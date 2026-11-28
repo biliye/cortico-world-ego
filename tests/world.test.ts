@@ -1393,12 +1393,14 @@ describe('video observation lifetime', () => {
     await advance(15000); expect(deferred).toHaveLength(5);
     for (const scene of deferred.slice(1)) expect(scene.render()).not.toBe(null);
   });
-  it('only renews the Bilibili observer while scenes wait and passes the watched page to handoff', async () => {
+  it('retries ordinary renewal failures without discarding scenes and passes the active page to foreground commands', async () => {
     cfg.video.smoothWatch = false;
     const run = browser.run.bind(browser);
+    let renewals = 0;
     browser.run = async (op, args) => {
       const result = await run(op, args);
       if (args.action === 'play' && args.resetFrames) result.value.renewDanmakuWatch = true;
+      if (args.action === 'watch-renew' && ++renewals === 1) return { spaceId: 1, error: 'temporary failure', code: 'EGO_OPERATION_FAILED' };
       return result;
     };
     vi.useFakeTimers(); await call('video', { page: 'p1', action: 'watch', danmaku: false });
@@ -1408,6 +1410,13 @@ describe('video observation lifetime', () => {
     await advance(30000);
     expect(browser.calls.slice(count)).toHaveLength(6);
     expect(browser.calls.slice(count).every(call => call.args.action === 'watch-renew')).toBe(true);
+    expect(world.status()).toMatchObject({ watching: 'p1', connected: true, halted: false });
+    await call('open', { url: 'https://example.com' });
+    expect(browser.calls.at(-1)).toMatchObject({ op: 'open', args: { danmakuWatchPage: 'p1' } });
+    expect(await deferred[0].render()).not.toBe(null);
+    await (world as any).queue;
+    expect(browser.calls.at(-1)?.args.action).toBe('play');
+    for (const scene of deferred.slice(1)) expect(await scene.render()).not.toBe(null);
     await call('handoff');
     expect(browser.calls.at(-1)).toMatchObject({ op: 'handoff', args: { page: 'p1' } });
   });

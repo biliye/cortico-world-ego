@@ -569,9 +569,12 @@ export class EgoWorld implements World {
     const combined = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal;
     let receipt: BridgeReceipt;
     try {
+      const watch = this.watch;
+      const watchedPage = operation === 'video' ? args.danmakuWatchPage : watch?.renewDanmakuWatch ? watch.page : undefined;
       receipt = normalizeFailure(await this.bridge.run(operation, {
         ...args, restoreMinimized: this.options.cfg.restoreMinimized,
         spaceId: byName ? undefined : this.saved.spaceId, spaceName: this.spaceName,
+        ...(typeof watchedPage === 'string' && { danmakuWatchPage: watchedPage, danmakuWatchLeaseMs: bounded(this.options.cfg.requestTimeoutMs, 5000, 120000, 45000) }),
       }, combined, canEvaluate));
     } catch (error) {
       throw new BrowserCommandError(String(error), 'Ego command failed (EGO_OPERATION_FAILED). Check the browser and the World panel before retrying.');
@@ -710,6 +713,7 @@ export class EgoWorld implements World {
     const watchOnPage = this.watch && this.watch.page === args.page ? this.watch : undefined;
     const plan = watchOnPage?.plan ?? samplingPlan(this.options.cfg, sampling, danmaku);
     const videoArgs = { ...args, ...captureOptions(plan), danmaku: danmaku ?? plan.danmaku,
+      ...(this.watch?.renewDanmakuWatch && { danmakuWatchPage: this.watch.page }),
       collecting: action === 'watch' || this.watch?.page === args.page,
       snapshotOnly: action === 'look' && this.watch?.page === args.page };
     const startingWatch = action === 'watch';
@@ -934,7 +938,11 @@ export class EgoWorld implements World {
         this.timer = undefined;
         try {
           if (watch.backpressured) {
-            await this.command('video', { page: watch.page, action: 'watch-renew', renewDanmakuWatch: true });
+            try { await this.command('video', { page: watch.page, action: 'watch-renew', renewDanmakuWatch: true }); }
+            catch {
+              // command() already applies confirmed loss of control or connection.
+              // An ordinary renewal failure should leave completed scenes available.
+            }
             this.schedule(watch);
             return;
           }

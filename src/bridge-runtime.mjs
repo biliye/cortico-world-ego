@@ -40,6 +40,16 @@ async function cleanupBeforeHandoff(task, pageLabel) {
   } catch { /* The page-side lease expires even if cleanup fails. */ }
   finally { clearTimeout(timer); }
 }
+// Ego serializes native calls, including CDP on other tabs, while a navigation is pending.
+async function renewWatchLease(task, pageLabel, commandTimeoutMs) {
+  try {
+    await task.page(pageLabel).cdp('Runtime.evaluate', {
+      expression: `(${bilibiliDanmakuRequests})('renew', ${JSON.stringify(commandTimeoutMs ?? null)})`, returnByValue: true,
+    }, { timeout: 1000 });
+  } catch (error) {
+    if (isPlaybackSpaceFailure(error)) throw error;
+  }
+}
 export async function execute({ operation, args }) {
   if (operation === 'evaluate' && args.allowPageScripts !== true) {
     return { error: 'Page JavaScript is disabled in the Ego settings.', code: 'EGO_PAGE_SCRIPTS_DISABLED', uncertain: false };
@@ -70,6 +80,7 @@ export async function execute({ operation, args }) {
     } else {
       task = await taskSpace(args.spaceId ?? args.spaceName);
     }
+    if (args.danmakuWatchPage) await renewWatchLease(task, args.danmakuWatchPage, args.danmakuWatchLeaseMs);
     let value;
     if (operation === 'connect' || operation === 'resume') value = { name: task.name, pages: await inventory(task) };
     else if (operation === 'tabs') {
@@ -152,6 +163,7 @@ export async function execute({ operation, args }) {
         default: throw new Error(`Unsupported operation ${operation}`);
       }
     }
+    if (args.danmakuWatchPage) await renewWatchLease(task, args.danmakuWatchPage).catch(() => {});
     return { spaceId: task.spaceId, value: value ?? null };
   } catch (error) {
     // Once a Space is selected, diagnostics can include page text. A generic code

@@ -45,7 +45,7 @@ export function decodeDanmakuSegment(buf) {
 }
 
 /** Watch keeps an index when Resource Timing fills. A standalone look takes a snapshot. */
-export function bilibiliDanmakuRequests(action = 'read') {
+export function bilibiliDanmakuRequests(action = 'read', commandTimeoutMs) {
   const release = watch => {
     if (window.__corticoEgoDanmakuRequests !== watch) return;
     delete window.__corticoEgoDanmakuRequests;
@@ -84,7 +84,7 @@ export function bilibiliDanmakuRequests(action = 'read') {
     remember(performance.getEntriesByType('resource'));
     return urls;
   }
-  if (!watch && typeof PerformanceObserver === 'function') {
+  if (!watch && action === 'start' && typeof PerformanceObserver === 'function') {
     const observer = new PerformanceObserver(list => {
       const current = window.__corticoEgoDanmakuRequests;
       if (current?.observer !== observer) return;
@@ -97,7 +97,7 @@ export function bilibiliDanmakuRequests(action = 'read') {
   if (watch) {
     // If the host loses control, it can no longer run cleanup in this page.
     // Reject records past the deadline even when the browser delays timers in a background tab.
-    const leaseMs = 20_000;
+    const leaseMs = Number.isFinite(commandTimeoutMs) ? Math.min(120_000, Math.max(20_000, commandTimeoutMs)) : 20_000;
     clearTimeout(watch.timer);
     const expiresAt = watch.expiresAt = Date.now() + leaseMs;
     const current = watch;

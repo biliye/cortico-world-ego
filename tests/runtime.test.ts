@@ -171,6 +171,40 @@ it('drops a request arriving past the watch deadline even when the browser delay
   expect(fixture.index()).toBeUndefined();
   expect(index?.size).toBe(0);
 });
+it('keeps the same segment index through a foreground navigation longer than the lease', async () => {
+  const fixture = bilibiliWatchFixture();
+  await fixture.start();
+  fixture.deliver(fixture.second);
+  const index = fixture.index();
+  const goto = vi.fn(() => new Promise<void>(resolve => setTimeout(resolve, 25_000)));
+  task.newPage = async () => ({ label: 'p2', goto, url: async () => 'https://example.com', snapshot: async () => 'Slow page' });
+  const opening = execute({ operation: 'open', args: { url: 'https://example.com', danmakuWatchPage: 'p1', danmakuWatchLeaseMs: 30_000 } });
+  await vi.advanceTimersByTimeAsync(25_000);
+  expect(await opening).toMatchObject({ value: { page: 'p2', snapshot: 'Slow page' } });
+  expect(goto).toHaveBeenCalledOnce();
+  expect(fixture.index()).toBe(index);
+  expect(index?.get('42:2')).toBe(fixture.second);
+  expect(await fixture.look(true)).toMatchObject({ value: { danmaku: { status: 'available' } } });
+  await vi.advanceTimersByTimeAsync(21_000);
+  expect(fixture.disconnect).toHaveBeenCalledOnce();
+  expect(fixture.index()).toBeUndefined();
+});
+it('leaves the bounded lease to expire without another page operation if control is lost during navigation', async () => {
+  const fixture = bilibiliWatchFixture();
+  await fixture.start();
+  fixture.deliver(fixture.second);
+  const cdp = vi.spyOn(page, 'cdp');
+  const lost = Object.assign(new Error('Operator took control'), { code: 'EGO_TASK_SPACE_USER_IN_CONTROL' });
+  const goto = async () => { throw lost; };
+  task.newPage = async () => ({ label: 'p2', goto });
+  const rejected = await execute({ operation: 'open', args: {
+    url: 'https://example.com', danmakuWatchPage: 'p1', danmakuWatchLeaseMs: 30_000,
+  } });
+  expect(rejected.code).toBe('EGO_TASK_SPACE_USER_IN_CONTROL');
+  expect(cdp).toHaveBeenCalledOnce();
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(fixture.index()).toBeUndefined();
+});
 it('uses the current resource snapshot for a standalone look without a lasting observer', async () => {
   const fixture = bilibiliWatchFixture();
   expect(await fixture.look(true)).toMatchObject({

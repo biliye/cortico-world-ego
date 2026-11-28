@@ -64,28 +64,83 @@ it('attaches only iframe targets descending from the managed page and detaches i
   expect(calls.filter(c => c.method === 'Target.attachToTarget').map(c => c.params.targetId)).toEqual(['owned-child']);
   expect(calls.some(c => c.method === 'Target.detachFromTarget')).toBe(true);
 });
-it('observes Bilibili danmaku from the start of an enabled watch, before playback', async () => {
+function bilibiliWatchFixture() {
   const location = new URL('https://www.bilibili.com/video/BV1xx');
   task.tabs = async () => [{ label: 'p1', openedBy: 'agent', url: location.href }];
+  page.url = async () => location.href;
+  const first = 'https://api.bilibili.com/x/v2/dm/web/seg.so?oid=42&segment_index=1';
+  const second = first.replace('index=1', 'index=2');
+  const fetch = vi.fn(async (url: string) => url.includes('/seg.so')
+    ? new Response(new Uint8Array())
+    : new Response(JSON.stringify({ code: 0, data: {} })));
   const order: string[] = [];
   const observe = vi.fn(() => { order.push('observe'); });
-  const context = createContext({ URL, window: {}, PerformanceObserver: class {
+  const disconnect = vi.fn(() => { order.push('disconnect'); });
+  let deliver!: (url: string) => void;
+  const window = { __INITIAL_STATE__: { videoData: { cid: 42, aid: 1 } } };
+  const context = createContext({ URL, location, window, fetch, AbortSignal, TextDecoder,
+    performance: { getEntriesByType: () => [{ name: first }] }, PerformanceObserver: class {
+    constructor(callback: (list: { getEntries(): { name: string }[] }) => void) {
+      deliver = url => callback({ getEntries: () => [{ name: url }] });
+    }
     observe = observe;
+    disconnect = disconnect;
     takeRecords() { return []; }
   } });
-  page.evaluate = (script: string) => runInContext(script, context);
+  page.evaluate = (fn: string | Function, args: unknown) =>
+    runInContext(typeof fn === 'string' ? fn : `(${fn.toString()})(${JSON.stringify(args)})`, context);
   const cdp = page.cdp;
   page.cdp = async (method: string, params: unknown) => {
     if (method !== 'Runtime.evaluate') return cdp(method, params);
-    order.push('play');
-    return { result: { value: { found: true, paused: false } } };
+    order.push('video');
+    return { result: { value: { found: true, paused: false, time: 412, image: { base64: 'anBlZw==', mime: 'image/jpeg' } } } };
   };
-  const start = (danmaku: boolean) => execute({ operation: 'video', args: { page: 'p1', action: 'play', collecting: true, danmaku } });
-  expect(await start(false)).toMatchObject({ value: { found: true } });
-  expect(order).toEqual(['play']);
-  order.length = 0;
-  expect(await start(true)).toMatchObject({ value: { found: true } });
-  expect(order).toEqual(['observe', 'play']);
+  const start = () => execute({ operation: 'video', args: { page: 'p1', action: 'play', collecting: true, resetFrames: true, danmaku: false } });
+  const look = (danmaku: boolean) => execute({ operation: 'video', args: { page: 'p1', action: 'look', since: 405, danmaku } });
+  const index = () => (context.window as { __corticoEgoDanmakuRequests?: { urls: Map<string, string> } }).__corticoEgoDanmakuRequests?.urls;
+  return { first, second, start, look, index, fetch, observe, disconnect, order, deliver: (url: string) => deliver(url) };
+}
+it('indexes before playback with danmaku off and reads an already observed segment after it is enabled', async () => {
+  const fixture = bilibiliWatchFixture();
+  expect(await fixture.start()).toMatchObject({ value: { found: true } });
+  expect(fixture.order).toEqual(['observe', 'video']);
+  fixture.deliver(fixture.second);
+  expect((await fixture.look(false)).value).not.toHaveProperty('danmaku');
+  expect(fixture.fetch.mock.calls.map(([url]) => url)).not.toContain(fixture.second);
+  expect(await fixture.look(true)).toMatchObject({ value: { danmaku: { status: 'available' } } });
+  expect(fixture.fetch).toHaveBeenCalledWith(fixture.second, expect.anything());
+  expect(fixture.observe).toHaveBeenCalledOnce();
+});
+it('disconnects and clears the Bilibili segment index before handing off', async () => {
+  const fixture = bilibiliWatchFixture();
+  await fixture.start();
+  fixture.deliver(fixture.first);
+  const index = fixture.index();
+  expect(index?.size).toBe(1);
+  task.handOff = vi.fn(async () => {
+    expect(fixture.index()).toBeUndefined();
+    expect(fixture.disconnect).toHaveBeenCalledOnce();
+  });
+  expect(await execute({ operation: 'handoff', args: {} })).toMatchObject({ value: { handedOff: true } });
+  fixture.deliver(fixture.second);
+  expect(index?.size).toBe(0);
+});
+it('uses the current resource snapshot for a standalone look without a lasting observer', async () => {
+  const fixture = bilibiliWatchFixture();
+  expect(await fixture.look(true)).toMatchObject({
+    value: { danmaku: { status: 'unavailable', errors: ['Danmaku segment 2 has not been observed in this page'] } },
+  });
+  expect(fixture.observe).not.toHaveBeenCalled();
+  expect(fixture.index()).toBeUndefined();
+});
+it('keeps the monitor for an internal playback hold and disconnects on watch stop', async () => {
+  const fixture = bilibiliWatchFixture();
+  await fixture.start();
+  await execute({ operation: 'video', args: { page: 'p1', action: 'pause', preserveFrames: true } });
+  expect(fixture.disconnect).not.toHaveBeenCalled();
+  await execute({ operation: 'video', args: { page: 'p1', action: 'watch-stop' } });
+  expect(fixture.disconnect).toHaveBeenCalledOnce();
+  expect(fixture.index()).toBeUndefined();
 });
 it.each([true, false])('returns smooth scenes and later Bilibili subtitles regardless of danmaku: %s', async danmaku => {
   const location = new URL('https://www.bilibili.com/video/BV1xx');

@@ -287,20 +287,20 @@ describe('per-watch video-time sampling', () => {
   it('lets the agent toggle a watch and override a single look without editing host defaults', async () => {
     vi.useFakeTimers(); videoFixture();
     cfg.video.danmaku = false;
-    expect((await call('video', { page: 'p1', action: 'watch', danmaku: true, windowSec: 10, frameIntervalSec: 5 })).failed).toBeUndefined();
-    expect((await call('video', { page: 'p1', action: 'look', danmaku: false })).failed).toBeUndefined();
-    expect(browser.calls.at(-1)?.args.danmaku).toBe(false);
-    expect((await call('video', { page: 'p1', action: 'tune', danmaku: false })).text).toContain('"appliesAtBatch":2');
-    expect(world.status().sampling).toMatchObject({ current: { danmaku: true }, pending: { danmaku: false, windowSec: 10 } });
+    expect((await call('video', { page: 'p1', action: 'watch', danmaku: false, windowSec: 10, frameIntervalSec: 5 })).failed).toBeUndefined();
+    expect((await call('video', { page: 'p1', action: 'look', danmaku: true })).failed).toBeUndefined();
+    expect(browser.calls.at(-1)?.args.danmaku).toBe(true);
+    expect((await call('video', { page: 'p1', action: 'tune', danmaku: true })).text).toContain('"appliesAtBatch":2');
+    expect(world.status().sampling).toMatchObject({ current: { danmaku: false }, pending: { danmaku: true, windowSec: 10 } });
     await advance(10000);
-    expect((await call('video', { page: 'p1', action: 'tune', danmaku: true })).text).toContain('"appliesAtBatch":3');
+    expect((await call('video', { page: 'p1', action: 'tune', danmaku: false })).text).toContain('"appliesAtBatch":3');
     await advance(20000);
     expect(await Promise.all([0, 1, 2].map(batch))).toMatchObject([
-      { frameTimes: [0, 5, 10], observation: { danmaku: true } },
-      { frameTimes: [10, 15, 20], observation: { danmaku: false } },
-      { frameTimes: [20, 25, 30], observation: { danmaku: true } },
+      { frameTimes: [0, 5, 10], observation: { danmaku: false } },
+      { frameTimes: [10, 15, 20], observation: { danmaku: true } },
+      { frameTimes: [20, 25, 30], observation: { danmaku: false } },
     ]);
-    expect(browser.calls.filter(c => c.args.consumeFrames).map(c => c.args.danmaku)).toEqual([true, false, true]);
+    expect(browser.calls.filter(c => c.args.consumeFrames).map(c => c.args.danmaku)).toEqual([false, true, false]);
     expect(cfg.video.danmaku).toBe(false);
     await call('video', { page: 'p1', action: 'watch' });
     expect(world.status().sampling?.current.danmaku).toBe(false);
@@ -1192,6 +1192,7 @@ describe('video observation lifetime', () => {
     await advance(5000); expect(world.status().watching).toBe(null); expect(deferred).toHaveLength(1);
     const final = await deferred[0].render(); expect(final && typeof final !== 'string' && final.blobs).toHaveLength(1);
     expect(final && typeof final !== 'string' && final.text).toContain('"phase":"ended"');
+    expect(browser.calls).toContainEqual({ op: 'video', args: { spaceId: 1, page: 'p1', action: 'watch-stop' } });
     const count = browser.calls.length; await advance(60000); expect(browser.calls).toHaveLength(count);
     await call('navigate', { page: 'p1', url: 'https://example.com' }); expect(deferred[0].render()).toBe(null);
   });

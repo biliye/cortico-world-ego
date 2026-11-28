@@ -44,40 +44,54 @@ export function decodeDanmakuSegment(buf) {
   return out;
 }
 
-/** Keep observing requests even when the page's Resource Timing buffer is full. */
-export function observeBilibiliDanmaku() {
-  let state = window.__corticoEgoDanmakuRequests;
-  if (!state) {
-    const urls = new Map();
-    const remember = entries => {
-      for (const entry of entries) {
-        if (!entry.name.startsWith('https://api.bilibili.com/')) continue;
-        try {
-          const url = new URL(entry.name);
-          if (!url.pathname.endsWith('/seg.so')) continue;
-          const cid = url.searchParams.get('oid');
-          const index = Number(url.searchParams.get('segment_index'));
-          if (!/^[1-9]\d*$/.test(cid ?? '') || !Number.isSafeInteger(index) || index <= 0) continue;
-          const key = `${cid}:${index}`;
-          urls.delete(key);
-          urls.set(key, url.href);
-          if (urls.size > 64) urls.delete(urls.keys().next().value);
-        } catch { /* unrelated resource */ }
-      }
-    };
-    let observer;
-    if (typeof PerformanceObserver === 'function') {
-      observer = new PerformanceObserver(list => remember(list.getEntries()));
-      observer.observe({ type: 'resource', buffered: true });
-    }
-    state = window.__corticoEgoDanmakuRequests = { urls, observer, remember };
+/** Watch keeps an index when Resource Timing fills. A standalone look takes a snapshot. */
+export function bilibiliDanmakuRequests(action = 'read') {
+  const watch = window.__corticoEgoDanmakuRequests;
+  if (action === 'stop') {
+    delete window.__corticoEgoDanmakuRequests;
+    watch?.observer?.disconnect();
+    watch?.urls.clear();
+    return;
   }
-  state.remember(state.observer?.takeRecords() ?? performance.getEntriesByType('resource'));
-  return state.urls;
+  if (watch?.observer) {
+    if (action === 'read') {
+      watch.remember(watch.observer.takeRecords());
+      return watch.urls;
+    }
+    return;
+  }
+  const urls = new Map();
+  const remember = entries => {
+    for (const entry of entries) {
+      if (!entry.name.startsWith('https://api.bilibili.com/')) continue;
+      try {
+        const url = new URL(entry.name);
+        if (!url.pathname.endsWith('/seg.so')) continue;
+        const cid = url.searchParams.get('oid');
+        const index = Number(url.searchParams.get('segment_index'));
+        if (!/^[1-9]\d*$/.test(cid ?? '') || !Number.isSafeInteger(index) || index <= 0) continue;
+        const key = `${cid}:${index}`;
+        urls.delete(key);
+        urls.set(key, url.href);
+        if (urls.size > 64) urls.delete(urls.keys().next().value);
+      } catch { /* unrelated resource */ }
+    }
+  };
+  if (action === 'read') {
+    remember(performance.getEntriesByType('resource'));
+    return urls;
+  }
+  if (typeof PerformanceObserver === 'function') {
+    const observer = new PerformanceObserver(list => {
+      if (window.__corticoEgoDanmakuRequests?.observer === observer) remember(list.getEntries());
+    });
+    observer.observe({ type: 'resource', buffered: true });
+    window.__corticoEgoDanmakuRequests = { urls, observer, remember };
+  }
 }
 
 /** Serialized into the Bilibili page with the observer, decoder and selection function. */
-export async function bilibiliDanmaku({ time, since }, decode, select, observe = observeBilibiliDanmaku) {
+export async function bilibiliDanmaku({ time, since }, decode, select, requests = bilibiliDanmakuRequests) {
   const info = window.__INITIAL_STATE__?.videoData ?? window.__INITIAL_STATE__?.epInfo;
   const part = Number(new URL(location.href).searchParams.get('p') ?? 1);
   const cid = info?.pages?.[part - 1]?.cid ?? info?.cid ?? window.__INITIAL_STATE__?.cid;
@@ -85,7 +99,7 @@ export async function bilibiliDanmaku({ time, since }, decode, select, observe =
   if (!Number.isSafeInteger(Number(cid)) || Number(cid) <= 0) return { ...base, status: 'unavailable', reason: 'missing-video-cid' };
   let cache = window.__corticoEgoDanmaku;
   if (!cache || cache.cid !== String(cid)) cache = window.__corticoEgoDanmaku = { cid: String(cid), segments: new Map() };
-  const urls = observe();
+  const urls = requests();
   const first = Math.floor(since / 360) + 1, last = Math.floor(time / 360) + 1;
   const now = Date.now();
   const indices = first < last ? [last - 1, last] : [last];

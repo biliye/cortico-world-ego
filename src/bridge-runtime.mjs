@@ -1,6 +1,6 @@
 /** Executed by the official ego-browser Node runtime, whose helpers are globals. */
 import { videoOperation } from './video-page.mjs';
-import { bilibiliDanmaku, decodeDanmakuSegment, observeBilibiliDanmaku } from './bilibili-danmaku.mjs';
+import { bilibiliDanmaku, bilibiliDanmakuRequests, decodeDanmakuSegment } from './bilibili-danmaku.mjs';
 import { bilibiliComments } from './bilibili-comments.mjs';
 import { douyinDanmaku } from './douyin-danmaku.mjs';
 import { selectDanmaku } from './danmaku-selection.mjs';
@@ -18,6 +18,13 @@ function errorCode(error) {
 }
 function isPlaybackSpaceFailure(error) {
   return /^EGO_TASK_(SPACE_|HOST_)/.test(errorCode(error) ?? '');
+}
+function isBilibili(hostname) {
+  return /(^|\.)bilibili\.com$/.test(hostname);
+}
+async function watchBilibiliDanmaku(page, action) {
+  try { await page.evaluate(bilibiliDanmakuRequests, action); }
+  catch (error) { if (errorCode(error)?.startsWith('EGO_TASK_') || error.mayHaveLateEffects) throw error; }
 }
 export async function execute({ operation, args }) {
   if (operation === 'evaluate' && args.allowPageScripts !== true) {
@@ -68,7 +75,12 @@ export async function execute({ operation, args }) {
         value = { playing };
       } else value = pages;
     }
-    else if (operation === 'handoff') { await task.handOff(); value = { handedOff: true }; }
+    else if (operation === 'handoff') {
+      // Disconnect before handing off. An unavailable page must not prevent takeover.
+      const pages = (await task.tabs()).filter(tab => tab.label && isBilibili(new URL(tab.url ?? 'about:blank').hostname));
+      await Promise.allSettled(pages.map(tab => task.page(tab.label).evaluate(bilibiliDanmakuRequests, 'stop')));
+      await task.handOff(); value = { handedOff: true };
+    }
     else if (operation === 'finish') { value = await task.finish({ keep: [] }); }
     else if (operation === 'open') {
       const blank = (await task.tabs()).find(t => t.label && t.openedBy === 'agent' && /^(about:blank|chrome:\/\/newtab\/?)$/.test(t.url));
@@ -87,6 +99,7 @@ export async function execute({ operation, args }) {
       const entry = tabs.find(t => t.label === args.page);
       if (!entry) throw new Error(`Unknown managed page ${args.page}. Use ego_tabs for current page labels.`);
       const page = task.page(args.page);
+      if (args.stopWatching && isBilibili(new URL(entry.url ?? 'about:blank').hostname)) await watchBilibiliDanmaku(page, 'stop');
       switch (operation) {
         case 'read': value = await page.snapshot({ scope: args.fullPage === true ? 'full_page' : 'only_within_viewport' }); break;
         case 'navigate': await page.goto(args.url, { timeout: 30000 }); value = await page.snapshot(); break;
@@ -109,12 +122,13 @@ export async function execute({ operation, args }) {
           if (entry.openedBy !== 'agent') throw new Error('This page is user-owned; it cannot be closed by this World.');
           await page.close(); value = { closed: args.page }; break;
         case 'video': {
-          if (args.action === 'play' && args.collecting && args.danmaku !== false &&
-              /(^|\.)bilibili\.com$/.test(new URL(entry.url ?? 'about:blank').hostname)) {
-            // Start observing before the player can issue requests for the next segment.
-            try { await page.evaluate(`(() => { (${observeBilibiliDanmaku})(); })()`); }
-            catch (error) { if (errorCode(error)?.startsWith('EGO_TASK_') || error.mayHaveLateEffects) throw error; }
+          if (isBilibili(new URL(entry.url ?? 'about:blank').hostname)) {
+            if (args.action === 'play' && args.collecting && args.resetFrames) await watchBilibiliDanmaku(page, 'start');
+            if (args.action === 'watch-stop' || args.action === 'seek' || (args.action === 'pause' && !args.preserveFrames)) {
+              await watchBilibiliDanmaku(page, 'stop');
+            }
           }
+          if (args.action === 'watch-stop') break;
           value = await runVideo(task, page, args); break;
         }
         case 'bilibili': value = await page.evaluate(args.action === 'comments' ? bilibiliComments : bilibiliQuery, args); break;
@@ -210,10 +224,10 @@ async function runVideo(task, page, args) {
     state.captureNote = 'Video pixels could not be read (CORS/DRM/not ready). This image is the page viewport at capture time; it may not show the video.';
   }
   const hostname = capturedScene ? new URL(await page.url()).hostname : '';
-  const bilibili = /(^|\.)bilibili\.com$/.test(hostname);
+  const bilibili = isBilibili(hostname);
   const douyin = /(^|\.)douyin\.com$/.test(hostname);
   const danmakuReader = args.danmaku === false ? null : bilibili
-    ? `range => (${bilibiliDanmaku})(range, ${decodeDanmakuSegment}, ${selectDanmaku}, ${observeBilibiliDanmaku})`
+    ? `range => (${bilibiliDanmaku})(range, ${decodeDanmakuSegment}, ${selectDanmaku}, ${bilibiliDanmakuRequests})`
     : douyin ? `range => (${douyinDanmaku})(range, ${selectDanmaku})` : null;
   if (bilibili || danmakuReader) {
     const range = { time: state.time, since: args.since <= state.time ? args.since : Math.max(0, state.time - 15) };

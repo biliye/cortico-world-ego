@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { bilibiliDanmaku, decodeDanmakuSegment } from '../src/bilibili-danmaku.mjs';
+import { bilibiliDanmaku, bilibiliDanmakuRequests, decodeDanmakuSegment } from '../src/bilibili-danmaku.mjs';
 import { selectDanmaku } from '../src/danmaku-selection.mjs';
 import { douyinDanmaku } from '../src/douyin-danmaku.mjs';
 
@@ -60,6 +60,7 @@ it('reads new Bilibili segments even when the page resource timeline stops growi
     takeRecords() { return buffered.splice(0); }
   });
   const read = (time: number) => bilibiliDanmaku({ time, since: time - 5 }, decodeDanmakuSegment, selectDanmaku);
+  bilibiliDanmakuRequests('start');
   expect(await read(12)).toMatchObject({ status: 'available', comments: [{ text: '第一段' }] });
   deliver([{ name: url(123, 2) }, { name: url(999, 2) }]);
   expect(await read(412)).toMatchObject({ status: 'available', comments: [{ text: '第二段' }] });

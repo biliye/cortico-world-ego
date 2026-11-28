@@ -7,7 +7,7 @@ import type { EventOrigin, ToolCallContext, ToolDef, ToolOutcome, World, WorldHo
 import { mimeOfHandle } from 'cortico/core/blobs.ts';
 import { nowIso } from 'cortico/core/util.ts';
 import { CliBridge, type EgoBridge, type BridgeReceipt, type EvaluationTimeout } from './bridge.ts';
-import { bounded, egoConfigGroup, type EgoConfigSection } from './config.ts';
+import { EGO_DEFAULTS, bounded, egoConfigGroup, type EgoConfigSection } from './config.ts';
 import { EGO_TOOL_DECLS } from './tools.ts';
 import { AutoBridge, HelperBridge, type HelperStatus } from './helper-bridge.ts';
 import { prepareHelperLauncher } from './helper-launcher.ts';
@@ -36,7 +36,7 @@ interface Watch {
   nextSampleAt: number; batch: number; targetIndex: number; lastTime: number; playbackRate: number;
   plan: SamplingPlan; override: WatchOptions; pendingOverride?: WatchOptions;
   smoothWatch: boolean; deferredScenes: number; skipped?: { batches: number; from: number; to: number };
-  completed?: boolean; backpressured?: boolean;
+  completed?: boolean; backpressured?: boolean; renewDanmakuWatch?: boolean;
 }
 interface PendingScene {
   page: string; from: number; to: number;
@@ -48,6 +48,7 @@ const VIDEO_ENRICHMENT_POLL_MS = 1500;
 const VIDEO_ENRICHMENT_RETRY_MS = 3000;
 const VIDEO_ENRICHMENT_PROBE_MS = 2000;
 const VIDEO_ENRICHMENT_TIMEOUT_MS = 12_000;
+const HELD_DANMAKU_RENEW_MS = 5000;
 type VideoEnrichmentResults = Record<string, { complete: boolean; value: Record<string, unknown> } | null>;
 const SPACE_RESET_HINT = 'Old page labels and refs are invalid; use ego_tabs and reopen needed pages. Video watching has not resumed. The failed operation was not replayed.';
 interface SavedState { spaceId?: number; halted: boolean; reason: string; code?: string; spaceMissing?: boolean; uncertain?: boolean; observationTimeout?: boolean; evaluation?: EvaluationTimeout; evaluationRecoveryBlocked?: string; lastUnknownEvaluation?: EvaluationTimeout }
@@ -115,8 +116,12 @@ export class EgoWorld implements World {
     }
   }
   envPromptVars(): Record<string, string> { return { 'ego.spaceName': this.spaceName }; }
+  private pageScriptsEnabled(): boolean {
+    const { allowPageScripts = EGO_DEFAULTS.allowPageScripts } = this.options.cfg;
+    return allowPageScripts === true;
+  }
   tools(): ToolDef[] {
-    const specs = this.options.cfg.allowPageScripts === true
+    const specs = this.pageScriptsEnabled()
       ? EGO_TOOL_DECLS : EGO_TOOL_DECLS.filter(spec => spec.name !== 'ego_evaluate');
     return specs.map(spec => {
       if (spec.name === 'ego_search') return { ...spec, interruptible: true, handler: (args, ctx) => this.searchPublic(args, ctx) };
@@ -253,10 +258,13 @@ export class EgoWorld implements World {
           } else if (method === 'stop-helper') {
             this.clearSpaceRecovery();
             this.clearControlCheck();
-            if (this.transport?.selected === 'helper') this.clearPlaybackKeepalive();
+            if (this.transport?.selected === 'helper') {
+              this.clearPlaybackKeepalive();
+              await this.releaseWatchObservation(this.cancelWatch());
+            }
             await this.helper.stop(); this.helperStatus = 'offline';
             if (this.transport?.selected === 'helper') {
-              this.cancelWatch(); this.connected = false;
+              this.connected = false;
               if (!this.saved.halted) { this.saved.code = 'EGO_HELPER_UNAVAILABLE'; this.saved.reason = 'The operator stopped the ordinary-permission helper.'; await this.save(); }
             }
             await this.event('state', 'The operator stopped the ordinary-permission helper.', 'internal');
@@ -550,7 +558,7 @@ export class EgoWorld implements World {
     } finally { if (automatic) this.recoveringSpace = false; }
   }
   private async command(operation: string, args: Record<string, unknown>, signal?: AbortSignal, operatorResume = false, byName = false): Promise<any> {
-    const canEvaluate = operation === 'evaluate' ? () => this.options.cfg.allowPageScripts === true : undefined;
+    const canEvaluate = operation === 'evaluate' ? () => this.pageScriptsEnabled() : undefined;
     // The session can keep a stale handler, including while a command is queued.
     if (canEvaluate && !canEvaluate()) {
       throw new BrowserCommandError(PAGE_SCRIPTS_DISABLED.error, PAGE_SCRIPTS_HELP, true);
@@ -561,9 +569,12 @@ export class EgoWorld implements World {
     const combined = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal;
     let receipt: BridgeReceipt;
     try {
+      const watch = this.watch;
+      const watchedPage = operation === 'video' ? args.danmakuWatchPage : watch?.renewDanmakuWatch ? watch.page : undefined;
       receipt = normalizeFailure(await this.bridge.run(operation, {
         ...args, restoreMinimized: this.options.cfg.restoreMinimized,
         spaceId: byName ? undefined : this.saved.spaceId, spaceName: this.spaceName,
+        ...(typeof watchedPage === 'string' && { danmakuWatchPage: watchedPage, danmakuWatchLeaseMs: bounded(this.options.cfg.requestTimeoutMs, 5000, 120000, 45000) }),
       }, combined, canEvaluate));
     } catch (error) {
       throw new BrowserCommandError(String(error), 'Ego command failed (EGO_OPERATION_FAILED). Check the browser and the World panel before retrying.');
@@ -630,24 +641,36 @@ export class EgoWorld implements World {
     return receipt.value;
   }
   private async handoff(): Promise<ToolOutcome> {
-    this.cancelWatch(); await this.command('handoff', {});
+    const watch = this.watch;
+    this.cancelWatch();
+    await this.command('handoff', watch?.renewDanmakuWatch ? { page: watch.page } : {});
     this.clearPlaybackKeepalive();
     this.saved.halted = true; this.saved.reason = 'Control was handed to the operator.'; this.saved.code = 'EGO_TASK_SPACE_USER_IN_CONTROL'; this.connected = false;
     this.saved.uncertain = false; this.saved.observationTimeout = false; this.clearControlCheck(); this.scheduleControlCheck();
     await this.save(); await this.event('state', this.saved.reason, 'internal');
     return { text: this.saved.reason };
   }
-  private cancelWatch(): void {
+  private cancelWatch(): string | undefined {
+    const page = this.watch?.page;
     this.generation++; if (this.timer) clearTimeout(this.timer); this.timer = undefined; this.watch = undefined;
     clearTimeout(this.enrichmentTimer); this.enrichmentTimer = undefined;
     this.pendingScenes.clear();
+    return page;
+  }
+  private async releaseWatchObservation(page: string | undefined): Promise<void> {
+    const spaceId = this.saved.spaceId;
+    if (!page || !spaceId || !this.connected || this.saved.halted) return;
+    await this.bridge.run('video', { spaceId, page, action: 'watch-stop' }, AbortSignal.timeout(VIDEO_ENRICHMENT_PROBE_MS)).catch(() => {});
   }
   private async invokeTool(operation: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<ToolOutcome> {
     const args = validate(operation, input);
     if (operation === 'handoff') return this.handoff();
     if (operation === 'upload' || operation === 'download') return this.transferFile(operation, args, signal);
-    if ((operation === 'close' || operation === 'navigate') && (this.watch?.page === args.page || [...this.pendingScenes].some(scene => scene.page === args.page))) this.cancelWatch();
     if (operation !== 'video') {
+      if ((operation === 'close' || operation === 'navigate') &&
+          (this.watch?.page === args.page || [...this.pendingScenes].some(scene => scene.page === args.page))) {
+        if (this.cancelWatch()) args.stopWatching = true;
+      }
       const diagnostic = this.isEvaluationDiagnostic(operation);
       const value = await this.command(operation, args, signal);
       if (operation === 'close' || operation === 'navigate') {
@@ -683,14 +706,28 @@ export class EgoWorld implements World {
     if (action === 'play' && this.watch?.backpressured && this.watch.page === args.page) {
       return { text: 'Playback is waiting for queued mosaics to be delivered. It will resume automatically after delivery.' };
     }
-    if (['pause', 'seek', 'exit', 'watch'].includes(action)) this.cancelWatch();
+    if (['pause', 'seek', 'exit', 'watch'].includes(action)) {
+      const previous = this.cancelWatch();
+      if (previous && previous !== args.page) await this.releaseWatchObservation(previous);
+    }
     const watchOnPage = this.watch && this.watch.page === args.page ? this.watch : undefined;
     const plan = watchOnPage?.plan ?? samplingPlan(this.options.cfg, sampling, danmaku);
     const videoArgs = { ...args, ...captureOptions(plan), danmaku: danmaku ?? plan.danmaku,
+      ...(this.watch?.renewDanmakuWatch && { danmakuWatchPage: this.watch.page }),
       collecting: action === 'watch' || this.watch?.page === args.page,
       snapshotOnly: action === 'look' && this.watch?.page === args.page };
-    const value = await this.command('video', { ...videoArgs, resetFrames: action === 'watch' || action === 'exit', action: action === 'watch' ? 'play' : action === 'exit' ? 'pause' : action }, signal);
-    if (!value.found) return { text: `offset=0\n${JSON.stringify(value)}`, ...(action === 'inspect' ? {} : { failed: true as const }) };
+    const startingWatch = action === 'watch';
+    let value;
+    try {
+      value = await this.command('video', { ...videoArgs, resetFrames: startingWatch || action === 'exit', action: startingWatch ? 'play' : action === 'exit' ? 'pause' : action }, signal);
+    } catch (error) {
+      if (startingWatch) await this.releaseWatchObservation(String(args.page));
+      throw error;
+    }
+    if (!value.found) {
+      if (startingWatch) await this.releaseWatchObservation(String(args.page));
+      return { text: `offset=0\n${JSON.stringify(value)}`, ...(action === 'inspect' ? {} : { failed: true as const }) };
+    }
     if (['play', 'pause', 'exit', 'watch'].includes(action)) {
       const target: PlaybackTarget = { page: String(args.page), frameId: value.frameId, selector: args.selector as string | undefined, index: args.index as number | undefined };
       const key = JSON.stringify([target.page, target.frameId, target.selector ?? target.index ?? 0]);
@@ -709,14 +746,16 @@ export class EgoWorld implements World {
     const startedAt = Date.now();
     const watch: Watch = { page: String(args.page), frameId: value.frameId, selector: args.selector as string | undefined, index: args.index as number | undefined,
       since: value.time, source: value.source, generation: this.generation, nextSampleAt: startedAt, batch: 1, targetIndex: 1,
-      lastTime: value.time, playbackRate: 1, plan, override, smoothWatch: this.options.cfg.video.smoothWatch !== false, deferredScenes: 0 };
+      lastTime: value.time, playbackRate: 1, plan, override, smoothWatch: this.options.cfg.video.smoothWatch !== false, deferredScenes: 0,
+      renewDanmakuWatch: value.renewDanmakuWatch === true };
     this.watch = watch;
     let scene;
-    try { scene = await this.command('video', { ...videoArgs, action: 'sample', frameId: value.frameId }, signal); }
-    catch (error) { this.cancelWatch(); throw error; }
+    try { scene = await this.command('video', { ...videoArgs, action: 'sample', frameId: value.frameId, renewDanmakuWatch: watch.renewDanmakuWatch }, signal); }
+    catch (error) { await this.releaseWatchObservation(this.cancelWatch()); throw error; }
     if (!this.running || this.watch !== watch || this.generation !== watch.generation) return { text: 'Video collection stopped before the first frame was ready.' };
     if (!scene.found || scene.paused || scene.ended || scene.source !== watch.source) {
-      this.cancelWatch(); scene.observation = { phase: scene.ended ? 'ended' : 'stopped', watching: false, note: 'Playback stopped before the first collection window. Only the actually captured frames are returned.' };
+      await this.releaseWatchObservation(this.cancelWatch());
+      scene.observation = { phase: scene.ended ? 'ended' : 'stopped', watching: false, note: 'Playback stopped before the first collection window. Only the actually captured frames are returned.' };
       return this.videoOutcome(scene);
     }
     watch.since = scene.time;
@@ -885,17 +924,28 @@ export class EgoWorld implements World {
     if (!this.running || this.saved.halted || this.watch !== watch || !watch.backpressured || this.pendingScenes.size >= MAX_PENDING_SCENES) return;
     try {
       const value = await this.command('video', { ...watch, action: 'play' });
-      if (!value.found || value.ended || value.paused || value.source !== watch.source) { this.cancelWatch(); return; }
+      if (!value.found || value.ended || value.paused || value.source !== watch.source) { await this.releaseWatchObservation(this.cancelWatch()); return; }
       watch.backpressured = false; this.updateTiming(watch, value, Date.now()); this.schedule(watch);
       await this.event('video.state', 'Scene delivery caught up; playback and observation resumed.', 'internal');
-    } catch (error) { this.cancelWatch(); await this.event('video.state', `Video observation stopped: ${String(error)}`, 'external'); }
+    } catch (error) { await this.releaseWatchObservation(this.cancelWatch()); await this.event('video.state', `Video observation stopped: ${String(error)}`, 'external'); }
   }
   private schedule(watch: Watch): void {
-    if (!this.running || this.saved.halted || this.watch !== watch) return;
-    this.timer = setTimeout(() => {
+    if (!this.running || this.saved.halted || this.watch !== watch || (watch.backpressured && !watch.renewDanmakuWatch)) return;
+    clearTimeout(this.timer);
+    const timer = setTimeout(() => {
       void this.serial(async () => {
-        if (!this.running || this.watch !== watch || this.generation !== watch.generation || this.saved.halted) return;
+        if (this.timer !== timer || !this.running || this.watch !== watch || this.generation !== watch.generation || this.saved.halted) return;
+        this.timer = undefined;
         try {
+          if (watch.backpressured) {
+            try { await this.command('video', { page: watch.page, action: 'watch-renew', renewDanmakuWatch: true }); }
+            catch {
+              // command() already applies confirmed loss of control or connection.
+              // An ordinary renewal failure should leave completed scenes available.
+            }
+            this.schedule(watch);
+            return;
+          }
           const observe = watch.targetIndex >= Math.max(1, watch.plan.plannedFrames - 1);
           const startedAt = Date.now();
           let value = await this.command('video', { ...watch, ...captureOptions(watch.plan), collecting: true,
@@ -903,16 +953,18 @@ export class EgoWorld implements World {
             action: observe ? 'look' : 'sample', consumeFrames: observe, holdPlayback: observe && !watch.smoothWatch });
           if (!this.running || this.watch !== watch || this.generation !== watch.generation) return;
           if (!value.found || (!value.ended && value.paused) || value.source !== watch.source || value.time < watch.lastTime - 0.02) {
-            this.cancelWatch(); await this.event('video.state', `Watching stopped: ${JSON.stringify({ page: watch.page, found: value.found, paused: value.paused, ended: value.ended, sourceChanged: value.source !== watch.source })}`, 'internal'); return;
+            await this.releaseWatchObservation(this.cancelWatch());
+            await this.event('video.state', `Watching stopped: ${JSON.stringify({ page: watch.page, found: value.found, paused: value.paused, ended: value.ended, sourceChanged: value.source !== watch.source })}`, 'internal'); return;
           }
           if (value.samplePending) { this.updateTiming(watch, value, startedAt); this.schedule(watch); return; }
           if (value.ended) {
             if (!observe && !value.batchComplete) value = await this.command('video', { ...watch, ...captureOptions(watch.plan), collecting: true, action: 'look', consumeFrames: true });
             if (!this.running || this.watch !== watch || this.generation !== watch.generation) return;
-            if (!value.found || !value.ended || value.source !== watch.source) { this.cancelWatch(); return; }
+            if (!value.found || !value.ended || value.source !== watch.source) { await this.releaseWatchObservation(this.cancelWatch()); return; }
             // Natural completion keeps its last scene deliverable. Explicit cancellation still invalidates it.
             watch.completed = true; this.watch = undefined; this.timer = undefined;
             if (value.time !== watch.since) this.publishScene(watch, value, true);
+            await this.releaseWatchObservation(watch.page);
             await this.event('video.state', `Playback ended; final observation generated for page=${watch.page}.`, 'internal');
             return;
           }
@@ -934,21 +986,24 @@ export class EgoWorld implements World {
             watch.backpressured = true;
             if (!value.playbackHeld) await this.command('video', { ...watch, action: 'pause', preserveFrames: true });
             await this.event('video.state', 'Playback paused while completed mosaics wait for delivery. Observation resumes automatically after delivery; queued scenes are retained.', 'internal');
+            this.schedule(watch);
             return;
           }
           if (value.playbackHeld) {
             const resumedAt = Date.now();
             const resumed = await this.command('video', { ...watch, action: 'play' });
-            if (!resumed.found || resumed.paused || resumed.ended || resumed.source !== watch.source) { this.cancelWatch(); return; }
+            if (!resumed.found || resumed.paused || resumed.ended || resumed.source !== watch.source) { await this.releaseWatchObservation(this.cancelWatch()); return; }
             this.updateTiming(watch, resumed, resumedAt);
           }
           this.schedule(watch);
         } catch (error) {
-          this.cancelWatch(); await this.event('video.state', `Video observation stopped: ${String(error)}`, 'external');
+          await this.releaseWatchObservation(this.cancelWatch());
+          await this.event('video.state', `Video observation stopped: ${String(error)}`, 'external');
         }
       });
-    }, Math.max(0, watch.nextSampleAt - Date.now()));
-    this.timer.unref?.();
+    }, watch.backpressured ? HELD_DANMAKU_RENEW_MS : Math.max(0, watch.nextSampleAt - Date.now()));
+    this.timer = timer;
+    timer.unref?.();
   }
   private videoOutcome(value: any): ToolOutcome {
     const danmaku = value.danmaku;

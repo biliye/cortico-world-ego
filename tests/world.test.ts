@@ -287,20 +287,20 @@ describe('per-watch video-time sampling', () => {
   it('lets the agent toggle a watch and override a single look without editing host defaults', async () => {
     vi.useFakeTimers(); videoFixture();
     cfg.video.danmaku = false;
-    expect((await call('video', { page: 'p1', action: 'watch', danmaku: true, windowSec: 10, frameIntervalSec: 5 })).failed).toBeUndefined();
-    expect((await call('video', { page: 'p1', action: 'look', danmaku: false })).failed).toBeUndefined();
-    expect(browser.calls.at(-1)?.args.danmaku).toBe(false);
-    expect((await call('video', { page: 'p1', action: 'tune', danmaku: false })).text).toContain('"appliesAtBatch":2');
-    expect(world.status().sampling).toMatchObject({ current: { danmaku: true }, pending: { danmaku: false, windowSec: 10 } });
+    expect((await call('video', { page: 'p1', action: 'watch', danmaku: false, windowSec: 10, frameIntervalSec: 5 })).failed).toBeUndefined();
+    expect((await call('video', { page: 'p1', action: 'look', danmaku: true })).failed).toBeUndefined();
+    expect(browser.calls.at(-1)?.args.danmaku).toBe(true);
+    expect((await call('video', { page: 'p1', action: 'tune', danmaku: true })).text).toContain('"appliesAtBatch":2');
+    expect(world.status().sampling).toMatchObject({ current: { danmaku: false }, pending: { danmaku: true, windowSec: 10 } });
     await advance(10000);
-    expect((await call('video', { page: 'p1', action: 'tune', danmaku: true })).text).toContain('"appliesAtBatch":3');
+    expect((await call('video', { page: 'p1', action: 'tune', danmaku: false })).text).toContain('"appliesAtBatch":3');
     await advance(20000);
     expect(await Promise.all([0, 1, 2].map(batch))).toMatchObject([
-      { frameTimes: [0, 5, 10], observation: { danmaku: true } },
-      { frameTimes: [10, 15, 20], observation: { danmaku: false } },
-      { frameTimes: [20, 25, 30], observation: { danmaku: true } },
+      { frameTimes: [0, 5, 10], observation: { danmaku: false } },
+      { frameTimes: [10, 15, 20], observation: { danmaku: true } },
+      { frameTimes: [20, 25, 30], observation: { danmaku: false } },
     ]);
-    expect(browser.calls.filter(c => c.args.consumeFrames).map(c => c.args.danmaku)).toEqual([true, false, true]);
+    expect(browser.calls.filter(c => c.args.consumeFrames).map(c => c.args.danmaku)).toEqual([false, true, false]);
     expect(cfg.video.danmaku).toBe(false);
     await call('video', { page: 'p1', action: 'watch' });
     expect(world.status().sampling?.current.danmaku).toBe(false);
@@ -354,17 +354,16 @@ afterEach(async () => { vi.useRealTimers(); await world.stop(); if (!dir.startsW
 describe('contract and tools', () => {
   it('matches self-description and declares all actually emitted events', () => {
     const defaultTools = world.tools().map(t => t.name);
-    expect(defaultTools).not.toContain('ego_evaluate');
-    expect(EGO.defaults().allowPageScripts).toBe(false);
-    cfg.allowPageScripts = true;
-    expect(world.tools().map(t => t.name)).toEqual(EGO.describe!.tools.map(t => t.name));
-    expect(world.tools().map(t => t.name).filter(name => name !== 'ego_evaluate')).toEqual(defaultTools);
+    expect(EGO.defaults().allowPageScripts).toBe(true);
+    expect(defaultTools).toEqual(EGO.describe!.tools.map(t => t.name));
+    cfg.allowPageScripts = false;
+    expect(world.tools().map(t => t.name)).toEqual(defaultTools.filter(name => name !== 'ego_evaluate'));
     expect(events[0]).toMatchObject({ type: 'ego.state', origin: 'internal' });
     expect(EGO.describe!.events.map(e => e.type)).toEqual(['ego.result', 'ego.state', 'ego.video.state', 'ego.video.scene']);
     expect(EGO.defaults().enabled).toBe(false);
   });
-  it('delivers opted-in evaluation results as external events and rejects caller-provided permission', async () => {
-    cfg.allowPageScripts = true;
+  it('delivers results by default for old config missing the switch and rejects caller-provided permission', async () => {
+    delete cfg.allowPageScripts;
     const args = { page: 'p1', expression: 'document.title' };
     const count = browser.calls.length;
     const rejected = await rawCall('evaluate', { ...args, allowPageScripts: true });
@@ -1193,6 +1192,7 @@ describe('video observation lifetime', () => {
     await advance(5000); expect(world.status().watching).toBe(null); expect(deferred).toHaveLength(1);
     const final = await deferred[0].render(); expect(final && typeof final !== 'string' && final.blobs).toHaveLength(1);
     expect(final && typeof final !== 'string' && final.text).toContain('"phase":"ended"');
+    expect(browser.calls).toContainEqual({ op: 'video', args: { spaceId: 1, page: 'p1', action: 'watch-stop' } });
     const count = browser.calls.length; await advance(60000); expect(browser.calls).toHaveLength(count);
     await call('navigate', { page: 'p1', url: 'https://example.com' }); expect(deferred[0].render()).toBe(null);
   });
@@ -1392,6 +1392,33 @@ describe('video observation lifetime', () => {
     expect(browser.calls.at(-1)?.args.action).toBe('play'); expect(world.status().watching).toBe('p1');
     await advance(15000); expect(deferred).toHaveLength(5);
     for (const scene of deferred.slice(1)) expect(scene.render()).not.toBe(null);
+  });
+  it('retries ordinary renewal failures without discarding scenes and passes the active page to foreground commands', async () => {
+    cfg.video.smoothWatch = false;
+    const run = browser.run.bind(browser);
+    let renewals = 0;
+    browser.run = async (op, args) => {
+      const result = await run(op, args);
+      if (args.action === 'play' && args.resetFrames) result.value.renewDanmakuWatch = true;
+      if (args.action === 'watch-renew' && ++renewals === 1) return { spaceId: 1, error: 'temporary failure', code: 'EGO_OPERATION_FAILED' };
+      return result;
+    };
+    vi.useFakeTimers(); await call('video', { page: 'p1', action: 'watch', danmaku: false });
+    await advance(60000);
+    expect(deferred).toHaveLength(4);
+    const count = browser.calls.length;
+    await advance(30000);
+    expect(browser.calls.slice(count)).toHaveLength(6);
+    expect(browser.calls.slice(count).every(call => call.args.action === 'watch-renew')).toBe(true);
+    expect(world.status()).toMatchObject({ watching: 'p1', connected: true, halted: false });
+    await call('open', { url: 'https://example.com' });
+    expect(browser.calls.at(-1)).toMatchObject({ op: 'open', args: { danmakuWatchPage: 'p1' } });
+    expect(await deferred[0].render()).not.toBe(null);
+    await (world as any).queue;
+    expect(browser.calls.at(-1)?.args.action).toBe('play');
+    for (const scene of deferred.slice(1)) expect(await scene.render()).not.toBe(null);
+    await call('handoff');
+    expect(browser.calls.at(-1)).toMatchObject({ op: 'handoff', args: { page: 'p1' } });
   });
   it('does not resume playback from backlog delivery after an explicit pause', async () => {
     cfg.video.smoothWatch = false;

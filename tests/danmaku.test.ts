@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { bilibiliDanmaku, decodeDanmakuSegment } from '../src/bilibili-danmaku.mjs';
+import { bilibiliDanmaku, bilibiliDanmakuRequests, decodeDanmakuSegment } from '../src/bilibili-danmaku.mjs';
 import { selectDanmaku } from '../src/danmaku-selection.mjs';
 import { douyinDanmaku } from '../src/douyin-danmaku.mjs';
 
@@ -18,6 +18,7 @@ function fixture(urls: string[], body: Uint8Array, likes: Record<string, { likes
   const win = { __INITIAL_STATE__: { videoData: { cid: 123 } } };
   vi.stubGlobal('window', win); vi.stubGlobal('location', { href: 'https://www.bilibili.com/video/BVfixture' });
   vi.stubGlobal('performance', { getEntriesByType: () => urls.map(name => ({ name })) });
+  vi.stubGlobal('PerformanceObserver', undefined);
   const fetch = vi.fn(async (url: string, _options?: unknown) => url.includes('/thumbup/stats')
     ? { ok: true, json: async () => likes ? { code: 0, data: likes } : { code: -400 } }
     : { ok: true, arrayBuffer: async () => body.buffer });
@@ -46,30 +47,64 @@ it('reports unavailable requests and preserves actual network failure instead of
   fixture([url(123)], segment([])).fetch.mockRejectedValue(new Error('CORS blocked'));
   expect(await bilibiliDanmaku({ time: 15, since: 0 }, decodeDanmakuSegment, selectDanmaku)).toMatchObject({ status: 'unavailable', errors: ['CORS blocked'] });
 });
-it('merges boundary segments, deduplicates ids and spreads at most 12 comments over the interval', async () => {
+it('reads new Bilibili segments even when the page resource timeline stops growing', async () => {
+  vi.useFakeTimers();
+  const f = fixture([url(123)], segment([[1n, 10, '第一段'], [2n, 410, '第二段'], [3n, 745, '第三段']]));
+  const buffered = [{ name: url(123) }];
+  const observe = vi.fn();
+  let deliver!: (entries: { name: string }[]) => void;
+  vi.stubGlobal('PerformanceObserver', class {
+    constructor(callback: (list: { getEntries(): { name: string }[] }) => void) {
+      deliver = entries => callback({ getEntries: () => entries });
+    }
+    observe = observe;
+    takeRecords() { return buffered.splice(0); }
+  });
+  const read = (time: number) => bilibiliDanmaku({ time, since: time - 5 }, decodeDanmakuSegment, selectDanmaku);
+  bilibiliDanmakuRequests('start');
+  expect(await read(12)).toMatchObject({ status: 'available', comments: [{ text: '第一段' }] });
+  deliver([{ name: url(123, 2) }, { name: url(999, 2) }]);
+  expect(await read(412)).toMatchObject({ status: 'available', comments: [{ text: '第二段' }] });
+  buffered.push({ name: url(123, 3) });
+  expect(await read(747)).toMatchObject({ status: 'available', comments: [{ text: '第三段' }] });
+  expect(observe).toHaveBeenCalledOnce();
+  expect(observe).toHaveBeenCalledWith({ type: 'resource', buffered: true });
+  expect(f.segmentCalls()).toEqual([url(123), url(123, 2), url(123, 3)]);
+});
+it('merges boundary segments, deduplicates ids and spreads at most six comments over the interval', async () => {
   const lines: Array<[bigint, number, string]> = Array.from({ length: 30 }, (_, i) => [BigInt(i + 1), 350 + i / 2, `弹幕 ${i}`]);
   const f = fixture([url(123, 1), url(123, 2)], segment(lines));
   const result = await bilibiliDanmaku({ time: 370, since: 350 }, decodeDanmakuSegment, selectDanmaku);
-  expect(result.status).toBe('available'); expect('totalInRange' in result && result.totalInRange).toBe(30); expect(result.comments).toHaveLength(12);
+  expect(result.status).toBe('available'); expect('totalInRange' in result && result.totalInRange).toBe(30); expect(result.comments).toHaveLength(6);
   expect(result.comments[0].text).toBe('弹幕 0'); expect(result.comments.at(-1)?.text).toBe('弹幕 29'); expect(f.segmentCalls()).toEqual([url(123, 1), url(123, 2)]);
 });
-it('looks up likes only inside the video interval and keeps the most-liked copy within each second', async () => {
+it('looks up likes only inside the video interval and keeps the most-liked copy across the scene', async () => {
   const body = segment([[1n, 2, '区间外'], [2n, 11, ' 好  球 '], [3n, 11.5, '好 球'], [4n, 12, '好 球']]);
   const { fetch } = fixture([url(123)], body, { '2': { likes: 0 }, '3': { likes: 17 } });
   const result = await bilibiliDanmaku({ time: 15, since: 10 }, decodeDanmakuSegment, selectDanmaku);
-  expect(result).toMatchObject({ status: 'available', likesStatus: 'partial', totalInRange: 3, uniqueTextInRange: 2, truncated: false,
-    comments: [{ id: '3', time: 11.5, likes: 17 }, { id: '4', time: 12 }] });
+  expect(result).toMatchObject({ status: 'available', likesStatus: 'partial', totalInRange: 3, uniqueTextInRange: 1, truncated: false,
+    comments: [{ id: '3', time: 11.5, likes: 17 }] });
   const request = new URL(fetch.mock.calls[1][0]);
   expect(request.pathname).toBe('/x/v2/dm/thumbup/stats');
   expect(request.searchParams.get('ids')).toBe('2,3,4');
 });
-it('prioritizes high likes in dense seconds without losing coverage of later seconds', () => {
+it('uses one Bilibili likes request with at most 40 candidates', async () => {
+  const lines: Array<[bigint, number, string]> = Array.from({ length: 90 }, (_, i) => [BigInt(i + 1), 11, `弹幕 ${i}`]);
+  const { fetch } = fixture([url(123)], segment(lines));
+  const result = await bilibiliDanmaku({ time: 15, since: 10 }, decodeDanmakuSegment, selectDanmaku);
+  const requests = fetch.mock.calls.map(([url]) => new URL(url)).filter(url => url.pathname === '/x/v2/dm/thumbup/stats');
+  expect(requests).toHaveLength(1);
+  const ids = requests[0].searchParams.get('ids')?.split(',') ?? [];
+  expect(ids).toHaveLength(40); expect(ids[0]).toBe('1'); expect(ids.at(-1)).toBe('90');
+  expect(result.comments).toHaveLength(6);
+});
+it('prioritizes high likes in dense seconds and reserves coverage for later parts of the scene', () => {
   const dense = Array.from({ length: 15 }, (_, i) => ({ id: String(i), time: 20 + i / 100, text: `弹幕 ${i}`, likes: i }));
   const later = { id: 'later', time: 21, text: '下一秒', likes: 0 };
   const result = selectDanmaku([...dense, later]);
   expect(result.likesStatus).toBe('available');
   expect(result).toMatchObject({ totalInRange: 16, uniqueTextInRange: 16, truncated: true });
-  expect(result.comments).toHaveLength(12);
+  expect(result.comments).toHaveLength(6);
   expect(result.comments).toContainEqual(dense[14]);
   expect(result.comments).not.toContainEqual(dense[0]);
   expect(result.comments.at(-1)).toEqual(later);

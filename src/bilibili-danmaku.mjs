@@ -44,8 +44,69 @@ export function decodeDanmakuSegment(buf) {
   return out;
 }
 
-/** Serialized into the Bilibili page with the standalone decoder and selection function. */
-export async function bilibiliDanmaku({ time, since }, decode, select) {
+/** Watch keeps an index when Resource Timing fills. A standalone look takes a snapshot. */
+export function bilibiliDanmakuRequests(action = 'read', commandTimeoutMs) {
+  const release = watch => {
+    if (window.__corticoEgoDanmakuRequests !== watch) return;
+    delete window.__corticoEgoDanmakuRequests;
+    clearTimeout(watch.timer);
+    watch.observer?.disconnect();
+    watch.urls.clear();
+  };
+  let watch = window.__corticoEgoDanmakuRequests;
+  if (watch && (action === 'stop' || !(Date.now() < watch.expiresAt))) {
+    release(watch);
+    watch = undefined;
+  }
+  if (action === 'stop') return;
+  const urls = new Map();
+  const remember = entries => {
+    for (const entry of entries) {
+      if (!entry.name.startsWith('https://api.bilibili.com/')) continue;
+      try {
+        const url = new URL(entry.name);
+        if (!url.pathname.endsWith('/seg.so')) continue;
+        const cid = url.searchParams.get('oid');
+        const index = Number(url.searchParams.get('segment_index'));
+        if (!/^[1-9]\d*$/.test(cid ?? '') || !Number.isSafeInteger(index) || index <= 0) continue;
+        const key = `${cid}:${index}`;
+        urls.delete(key);
+        urls.set(key, url.href);
+        if (urls.size > 64) urls.delete(urls.keys().next().value);
+      } catch { /* unrelated resource */ }
+    }
+  };
+  if (action === 'read') {
+    if (watch) {
+      watch.remember(watch.observer.takeRecords());
+      return watch.urls;
+    }
+    remember(performance.getEntriesByType('resource'));
+    return urls;
+  }
+  if (!watch && action === 'start' && typeof PerformanceObserver === 'function') {
+    const observer = new PerformanceObserver(list => {
+      const current = window.__corticoEgoDanmakuRequests;
+      if (current?.observer !== observer) return;
+      if (Date.now() >= current.expiresAt) release(current);
+      else remember(list.getEntries());
+    });
+    observer.observe({ type: 'resource', buffered: true });
+    watch = window.__corticoEgoDanmakuRequests = { urls, observer, remember };
+  }
+  if (watch) {
+    // If the host loses control, it can no longer run cleanup in this page.
+    // Reject records past the deadline even when the browser delays timers in a background tab.
+    const leaseMs = Number.isFinite(commandTimeoutMs) ? Math.min(120_000, Math.max(20_000, commandTimeoutMs)) : 20_000;
+    clearTimeout(watch.timer);
+    const expiresAt = watch.expiresAt = Date.now() + leaseMs;
+    const current = watch;
+    watch.timer = setTimeout(() => { if (current.expiresAt === expiresAt) release(current); }, leaseMs);
+  }
+}
+
+/** Serialized into the Bilibili page with the observer, decoder and selection function. */
+export async function bilibiliDanmaku({ time, since }, decode, select, requests = bilibiliDanmakuRequests) {
   const info = window.__INITIAL_STATE__?.videoData ?? window.__INITIAL_STATE__?.epInfo;
   const part = Number(new URL(location.href).searchParams.get('p') ?? 1);
   const cid = info?.pages?.[part - 1]?.cid ?? info?.cid ?? window.__INITIAL_STATE__?.cid;
@@ -53,25 +114,16 @@ export async function bilibiliDanmaku({ time, since }, decode, select) {
   if (!Number.isSafeInteger(Number(cid)) || Number(cid) <= 0) return { ...base, status: 'unavailable', reason: 'missing-video-cid' };
   let cache = window.__corticoEgoDanmaku;
   if (!cache || cache.cid !== String(cid)) cache = window.__corticoEgoDanmaku = { cid: String(cid), segments: new Map() };
-  // Reuse only URLs actually requested by this player's current CID. No guessed signed APIs.
-  const urls = new Map();
-  for (const r of performance.getEntriesByType('resource')) {
-    try {
-      const u = new URL(r.name);
-      if (u.protocol === 'https:' && u.hostname === 'api.bilibili.com' && /\/seg\.so$/.test(u.pathname) && u.searchParams.get('oid') === String(cid)) {
-        const index = Number(u.searchParams.get('segment_index'));
-        if (Number.isInteger(index) && index > 0) urls.set(index, u.href);
-      }
-    } catch { /* unrelated resource */ }
-  }
+  const urls = requests();
   const first = Math.floor(since / 360) + 1, last = Math.floor(time / 360) + 1;
   const now = Date.now();
   const indices = first < last ? [last - 1, last] : [last];
   const segments = await Promise.allSettled(indices.map(async index => {
     let saved = cache.segments.get(index);
     if (!saved || now - saved.at > 60000) {
-      if (!urls.has(index)) throw new Error(`Danmaku segment ${index} has not been observed in this page`);
-      const response = await fetch(urls.get(index), { credentials: 'include', signal: AbortSignal.timeout(6000) });
+      const url = urls.get(`${cid}:${index}`);
+      if (!url) throw new Error(`Danmaku segment ${index} has not been observed in this page`);
+      const response = await fetch(url, { credentials: 'include', signal: AbortSignal.timeout(6000) });
       if (!response.ok) throw new Error(`Danmaku HTTP ${response.status}`);
       const bytes = new Uint8Array(await response.arrayBuffer());
       if (bytes.length > 3 * 1024 * 1024) throw new Error('Danmaku segment exceeds 3 MiB');
@@ -86,8 +138,9 @@ export async function bilibiliDanmaku({ time, since }, decode, select) {
   const sorted = [...new Map(lines.map(line => [line.id, line])).values()].sort((a, b) => a.time - b.time);
   const ids = sorted.filter(line => /^[1-9]\d{0,18}$/.test(line.id)).map(line => line.id);
   // Bound the extra traffic for dense windows while retaining candidates throughout the clip.
-  const candidates = ids.length <= 80 ? ids
-    : Array.from({ length: 80 }, (_, index) => ids[Math.round(index * (ids.length - 1) / 79)]);
+  const limit = 40;
+  const candidates = ids.length <= limit ? ids
+    : Array.from({ length: limit }, (_, index) => ids[Math.round(index * (ids.length - 1) / (limit - 1))]);
   const likes = new Map();
   const lookupLikes = async batch => {
     const url = new URL('https://api.bilibili.com/x/v2/dm/thumbup/stats');
@@ -102,7 +155,7 @@ export async function bilibiliDanmaku({ time, since }, decode, select) {
       if (Number.isSafeInteger(count) && count >= 0) likes.set(id, count);
     }
   };
-  await Promise.allSettled([candidates.slice(0, 40), candidates.slice(40)].filter(batch => batch.length).map(lookupLikes));
+  if (candidates.length) await lookupLikes(candidates).catch(() => {});
   const selected = select(sorted.map(line => likes.has(line.id) ? { ...line, likes: likes.get(line.id) } : line));
   return { ...base, ...selected, cid, status: errors.length ? lines.length ? 'partial' : 'unavailable' : 'available',
     truncated: selected.truncated || first < last - 1, ...(errors.length ? { errors } : {}) };

@@ -1,6 +1,6 @@
 /** Executed by the official ego-browser Node runtime, whose helpers are globals. */
 import { videoOperation } from './video-page.mjs';
-import { bilibiliDanmaku, decodeDanmakuSegment } from './bilibili-danmaku.mjs';
+import { bilibiliDanmaku, bilibiliDanmakuRequests, decodeDanmakuSegment } from './bilibili-danmaku.mjs';
 import { bilibiliComments } from './bilibili-comments.mjs';
 import { douyinDanmaku } from './douyin-danmaku.mjs';
 import { selectDanmaku } from './danmaku-selection.mjs';
@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 
 const PLAYBACK_IFRAME_BUDGET_MS = 2000;
+const HANDOFF_CLEANUP_BUDGET_MS = 1000;
 
 function errorCode(error) {
   for (let e = error, i = 0; e && i < 5; e = e.cause, i++) {
@@ -18,6 +19,36 @@ function errorCode(error) {
 }
 function isPlaybackSpaceFailure(error) {
   return /^EGO_TASK_(SPACE_|HOST_)/.test(errorCode(error) ?? '');
+}
+function isBilibili(hostname) {
+  return /(^|\.)bilibili\.com$/.test(hostname);
+}
+async function watchBilibiliDanmaku(page, action) {
+  try { await page.evaluate(bilibiliDanmakuRequests, action); }
+  catch (error) { if (errorCode(error)?.startsWith('EGO_TASK_') || error.mayHaveLateEffects) throw error; }
+}
+async function cleanupBeforeHandoff(task, pageLabel) {
+  if (!pageLabel) return;
+  let timer;
+  try {
+    const cleanup = task.page(pageLabel).cdp('Runtime.evaluate', {
+      expression: `(${bilibiliDanmakuRequests})('stop')`,
+      returnByValue: true,
+    }, { timeout: HANDOFF_CLEANUP_BUDGET_MS });
+    const deadline = new Promise(resolve => { timer = setTimeout(resolve, HANDOFF_CLEANUP_BUDGET_MS); });
+    await Promise.race([cleanup, deadline]);
+  } catch { /* The page-side lease expires even if cleanup fails. */ }
+  finally { clearTimeout(timer); }
+}
+// Ego serializes native calls, including CDP on other tabs, while a navigation is pending.
+async function renewWatchLease(task, pageLabel, commandTimeoutMs) {
+  try {
+    await task.page(pageLabel).cdp('Runtime.evaluate', {
+      expression: `(${bilibiliDanmakuRequests})('renew', ${JSON.stringify(commandTimeoutMs ?? null)})`, returnByValue: true,
+    }, { timeout: 1000 });
+  } catch (error) {
+    if (isPlaybackSpaceFailure(error)) throw error;
+  }
 }
 export async function execute({ operation, args }) {
   if (operation === 'evaluate' && args.allowPageScripts !== true) {
@@ -49,6 +80,7 @@ export async function execute({ operation, args }) {
     } else {
       task = await taskSpace(args.spaceId ?? args.spaceName);
     }
+    if (args.danmakuWatchPage) await renewWatchLease(task, args.danmakuWatchPage, args.danmakuWatchLeaseMs);
     let value;
     if (operation === 'connect' || operation === 'resume') value = { name: task.name, pages: await inventory(task) };
     else if (operation === 'tabs') {
@@ -68,7 +100,10 @@ export async function execute({ operation, args }) {
         value = { playing };
       } else value = pages;
     }
-    else if (operation === 'handoff') { await task.handOff(); value = { handedOff: true }; }
+    else if (operation === 'handoff') {
+      await cleanupBeforeHandoff(task, args.page);
+      await task.handOff(); value = { handedOff: true };
+    }
     else if (operation === 'finish') { value = await task.finish({ keep: [] }); }
     else if (operation === 'open') {
       const blank = (await task.tabs()).find(t => t.label && t.openedBy === 'agent' && /^(about:blank|chrome:\/\/newtab\/?)$/.test(t.url));
@@ -87,6 +122,7 @@ export async function execute({ operation, args }) {
       const entry = tabs.find(t => t.label === args.page);
       if (!entry) throw new Error(`Unknown managed page ${args.page}. Use ego_tabs for current page labels.`);
       const page = task.page(args.page);
+      if (args.stopWatching && isBilibili(new URL(entry.url ?? 'about:blank').hostname)) await watchBilibiliDanmaku(page, 'stop');
       switch (operation) {
         case 'read': value = await page.snapshot({ scope: args.fullPage === true ? 'full_page' : 'only_within_viewport' }); break;
         case 'navigate': await page.goto(args.url, { timeout: 30000 }); value = await page.snapshot(); break;
@@ -108,11 +144,26 @@ export async function execute({ operation, args }) {
         case 'close':
           if (entry.openedBy !== 'agent') throw new Error('This page is user-owned; it cannot be closed by this World.');
           await page.close(); value = { closed: args.page }; break;
-        case 'video': value = await runVideo(task, page, args); break;
+        case 'video': {
+          const bilibili = isBilibili(new URL(entry.url || 'about:blank').hostname);
+          const startingWatch = args.action === 'play' && args.collecting && args.resetFrames;
+          if (bilibili) {
+            if (args.action === 'watch-stop' || args.action === 'seek' || (args.action === 'pause' && !args.preserveFrames)) {
+              await watchBilibiliDanmaku(page, 'stop');
+            } else if (startingWatch || args.renewDanmakuWatch) {
+              await watchBilibiliDanmaku(page, 'start');
+            }
+          }
+          if (args.action === 'watch-stop' || args.action === 'watch-renew') break;
+          value = await runVideo(task, page, args);
+          if (bilibili && startingWatch && value.found) value.renewDanmakuWatch = true;
+          break;
+        }
         case 'bilibili': value = await page.evaluate(args.action === 'comments' ? bilibiliComments : bilibiliQuery, args); break;
         default: throw new Error(`Unsupported operation ${operation}`);
       }
     }
+    if (args.danmakuWatchPage) await renewWatchLease(task, args.danmakuWatchPage).catch(() => {});
     return { spaceId: task.spaceId, value: value ?? null };
   } catch (error) {
     // Once a Space is selected, diagnostics can include page text. A generic code
@@ -202,10 +253,10 @@ async function runVideo(task, page, args) {
     state.captureNote = 'Video pixels could not be read (CORS/DRM/not ready). This image is the page viewport at capture time; it may not show the video.';
   }
   const hostname = capturedScene ? new URL(await page.url()).hostname : '';
-  const bilibili = /(^|\.)bilibili\.com$/.test(hostname);
+  const bilibili = isBilibili(hostname);
   const douyin = /(^|\.)douyin\.com$/.test(hostname);
   const danmakuReader = args.danmaku === false ? null : bilibili
-    ? `range => (${bilibiliDanmaku})(range, ${decodeDanmakuSegment}, ${selectDanmaku})`
+    ? `range => (${bilibiliDanmaku})(range, ${decodeDanmakuSegment}, ${selectDanmaku}, ${bilibiliDanmakuRequests})`
     : douyin ? `range => (${douyinDanmaku})(range, ${selectDanmaku})` : null;
   if (bilibili || danmakuReader) {
     const range = { time: state.time, since: args.since <= state.time ? args.since : Math.max(0, state.time - 15) };

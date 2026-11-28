@@ -4,12 +4,13 @@ import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { isLauncherAppNotFound, normalizeFailure } from './failures.ts';
+import { isLauncherAppNotFound, normalizeFailure, PAGE_SCRIPTS_DISABLED } from './failures.ts';
 export interface EvaluationTimeout {
   page?: string; timeoutMs?: number; executionStopped?: boolean; pageResponsive?: boolean; mayHaveLateEffects?: boolean;
 }
 export interface BridgeReceipt {
   spaceId?: number;
+  pageLabel?: string;
   value?: any;
   error?: string;
   code?: string;
@@ -17,22 +18,26 @@ export interface BridgeReceipt {
   evaluation?: EvaluationTimeout;
 }
 export interface EgoBridge {
-  run(operation: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<BridgeReceipt>;
+  run(operation: string, args: Record<string, unknown>, signal?: AbortSignal, canEvaluate?: () => boolean): Promise<BridgeReceipt>;
 }
 export class CliBridge implements EgoBridge {
   constructor(private readonly options: { cliFile: string; dataDir: string; timeoutMs: () => number; runtimeUrl?: string }) {}
-  async run(operation: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<BridgeReceipt> {
+  async run(operation: string, args: Record<string, unknown>, signal?: AbortSignal, canEvaluate?: () => boolean): Promise<BridgeReceipt> {
+    const evaluate = operation === 'evaluate';
+    if (evaluate && canEvaluate?.() !== true) return PAGE_SCRIPTS_DISABLED;
     signal?.throwIfAborted();
     const dir = resolve(this.options.dataDir, 'ego', 'rounds');
     await mkdir(dir, { recursive: true });
     const id = randomUUID();
     const input = join(dir, `${id}.mjs`), output = join(dir, `${id}.json`), screenshotFile = join(dir, `${id}.png`);
     const runtime = this.options.runtimeUrl ?? new URL('./bridge-runtime.mjs', import.meta.url).href;
-    const request = JSON.stringify({ operation, args: { ...args, screenshotFile } });
+    const request = JSON.stringify({ operation, args: { ...args, ...(evaluate && { allowPageScripts: true }), screenshotFile } });
     await writeFile(input, `import { execute } from ${JSON.stringify(runtime)};\nimport { writeFile } from 'node:fs/promises';\nawait writeFile(${JSON.stringify(output)}, JSON.stringify(await execute(${request})), {mode:0o600});\n`, { mode: 0o600 });
     let stderr = '', launched = false;
     try {
       signal?.throwIfAborted();
+      // Permission can change while writing the round file.
+      if (evaluate && canEvaluate?.() !== true) return PAGE_SCRIPTS_DISABLED;
       const file = this.options.cliFile || 'ego-browser';
       if (/\.(cmd|bat|ps1)$/i.test(file)) throw new Error('cliFile 必须是可执行文件（Windows 使用 ego-browser.exe），不能是 shell 脚本。');
       const code = `await import(${JSON.stringify(pathToFileURL(input).href)})`;

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { CliBridge } from '../src/bridge.ts';
@@ -19,6 +19,18 @@ afterEach(async () => {
 it('marks an actual command deadline with a stable timeout code without claiming the operation was cancelled', async () => {
   const result = await new CliBridge({ cliFile: 'fixture.exe', dataDir: dir, timeoutMs: () => 5 }).run('read', { spaceId: 1, page: 'p1' });
   expect(result).toMatchObject({ code: 'EGO_COMMAND_TIMEOUT', uncertain: true }); expect(child.kill).toHaveBeenCalledOnce();
+});
+it('rechecks page script permission after preparing a CLI round and before spawning', async () => {
+  const bridge = new CliBridge({ cliFile: 'fixture.exe', dataDir: dir, timeoutMs: () => 5 });
+  let allowed = true;
+  const canEvaluate = vi.fn(() => allowed);
+  const pending = bridge.run('evaluate', { page: 'p1', expression: 'document.title', allowPageScripts: true }, undefined, canEvaluate);
+  allowed = false;
+
+  expect(await pending).toMatchObject({ code: 'EGO_PAGE_SCRIPTS_DISABLED', uncertain: false });
+  expect(canEvaluate.mock.results.map(result => result.value)).toEqual([true, false]);
+  expect(spawn).not.toHaveBeenCalled();
+  expect(await readdir(join(dir, 'ego', 'rounds'))).toEqual([]);
 });
 it('keeps cancellation distinct from a recoverable observation deadline', async () => {
   const result = await new CliBridge({ cliFile: 'fixture.exe', dataDir: dir, timeoutMs: () => 1000 }).run('read', {}, AbortSignal.timeout(20));

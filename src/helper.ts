@@ -5,6 +5,7 @@ import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { CliBridge, type EgoBridge } from './bridge.ts';
+import { PAGE_SCRIPTS_DISABLED } from './failures.ts';
 import { HELPER_PROTOCOL, HelperBridge } from './helper-bridge.ts';
 import { isElevated } from './permissions.ts';
 export { isElevated } from './permissions.ts';
@@ -45,9 +46,8 @@ export async function startHelper(options: { dir: string; cliFile?: string; time
       if (!req.headers['content-type']?.startsWith('application/json')) return reply(415, { error: 'JSON required' });
       const request = JSON.parse(await body(req));
       if (!OPERATIONS.has(request.operation) || !request.args || typeof request.args !== 'object' || Array.isArray(request.args)) return reply(400, { error: 'Unsupported operation or arguments' });
-      if (request.operation === 'evaluate' && request.args.allowPageScripts !== true) {
-        return reply(200, { error: 'Page JavaScript is disabled in the Ego settings.', code: 'EGO_PAGE_SCRIPTS_DISABLED', uncertain: false });
-      }
+      const canEvaluate = request.operation === 'evaluate' ? () => request.args.allowPageScripts === true : undefined;
+      if (canEvaluate && !canEvaluate()) return reply(200, PAGE_SCRIPTS_DISABLED);
       const backgroundRead = (request.operation === 'video' && request.args.action === 'watch-enrichment')
         || (request.operation === 'tabs' && Array.isArray(request.args.playback));
       // A dropped background read can be cancelled without interrupting an operator command.
@@ -58,7 +58,7 @@ export async function startHelper(options: { dir: string; cliFile?: string; time
       }
       const run = queue.then(() => {
         cancellation?.signal.throwIfAborted();
-        return bridge.run(request.operation, request.args, cancellation?.signal);
+        return bridge.run(request.operation, request.args, cancellation?.signal, canEvaluate);
       });
       queue = run.then(() => {}, () => {});
       return reply(200, await run);

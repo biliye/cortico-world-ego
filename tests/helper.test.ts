@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { startHelper } from '../src/helper.ts';
-import { AutoBridge, HelperBridge, readEndpoint } from '../src/helper-bridge.ts';
+import { AutoBridge, HELPER_PROTOCOL, HelperBridge, readEndpoint } from '../src/helper-bridge.ts';
 import { normalizeFailure } from '../src/failures.ts';
 import type { EgoBridge } from '../src/bridge.ts';
 let dir: string, close: (() => Promise<void>) | undefined;
@@ -48,10 +48,43 @@ it('only forwards a page script from an authenticated host with explicit opt-in'
   const unauthenticated = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ operation: 'evaluate', args: enabled }) });
   expect(unauthenticated.status).toBe(401);
-  expect(await bridge.run('evaluate', args)).toMatchObject({ code: 'EGO_PAGE_SCRIPTS_DISABLED', uncertain: false });
+  const { token } = await readEndpoint(dir);
+  const denied = await fetch(url, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ operation: 'evaluate', args }) });
+  expect(await denied.json()).toMatchObject({ code: 'EGO_PAGE_SCRIPTS_DISABLED', uncertain: false });
   expect(run).not.toHaveBeenCalled();
-  expect(await bridge.run('evaluate', enabled)).toEqual({ value: 'Fixture title' });
-  expect(run.mock.calls).toEqual([['evaluate', enabled, undefined]]);
+  expect(await bridge.run('evaluate', args, undefined, () => true)).toEqual({ value: 'Fixture title' });
+  expect(run).toHaveBeenCalledWith('evaluate', enabled, undefined, expect.any(Function));
+});
+it('does not send a page script if permission is revoked during the helper health check', async () => {
+  const health = { protocol: HELPER_PROTOCOL, elevated: false, pid: process.pid };
+  await writeFile(join(dir, 'endpoint.json'), JSON.stringify({ ...health, port: 19300, token: '0'.repeat(64) }));
+  let allowed = true;
+  let enterHealthCheck!: () => void;
+  let releaseHealthCheck!: () => void;
+  const healthStarted = new Promise<void>(resolve => { enterHealthCheck = resolve; });
+  const healthReady = new Promise<void>(resolve => { releaseHealthCheck = resolve; });
+  const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+    if (String(input).endsWith('/health')) {
+      enterHealthCheck();
+      await healthReady;
+      return Response.json(health);
+    }
+    return Response.json({ value: 'Fixture title' });
+  });
+  try {
+    const bridge = new HelperBridge(dir, () => 1000);
+    const args = { page: 'p1', expression: 'document.title', allowPageScripts: true };
+    const pending = bridge.run('evaluate', args, undefined, () => allowed);
+    await healthStarted;
+    allowed = false;
+    releaseHealthCheck();
+    expect(await pending).toMatchObject({ code: 'EGO_PAGE_SCRIPTS_DISABLED', uncertain: false });
+    expect(request).toHaveBeenCalledOnce();
+    expect(request.mock.calls[0][0]).toBe('http://127.0.0.1:19300/health');
+  } finally {
+    request.mockRestore();
+  }
 });
 it.each([
   { operation: 'video', args: { action: 'watch-enrichment' } },
@@ -87,6 +120,20 @@ it('automatically uses the helper only after a definite elevated-client rejectio
   expect(ops).toEqual(['connect']);
   const uncertain = new AutoBridge({ run: async () => ({ error: 'timed out', uncertain: true }) }, ordinary, 'auto');
   expect((await uncertain.run('click', {})).uncertain).toBe(true); expect(ops).toEqual(['connect']);
+});
+it('passes the live script permission through the fallback from direct to helper', async () => {
+  let allowed = true;
+  const canEvaluate = () => allowed;
+  const direct = { run: vi.fn<EgoBridge['run']>(async () => {
+    allowed = false;
+    return { error: denied, uncertain: true };
+  }) };
+  const helper = { run: vi.fn<EgoBridge['run']>(async (_op, _args, _signal, authorize) => ({ value: authorize?.() })) };
+  const bridge = new AutoBridge(direct, helper, 'auto', async () => false);
+  const args = { page: 'p1', expression: 'document.title' };
+  expect(await bridge.run('evaluate', args, undefined, canEvaluate)).toEqual({ value: false });
+  expect(direct.run).toHaveBeenCalledWith('evaluate', args, undefined, canEvaluate);
+  expect(helper.run).toHaveBeenCalledWith('evaluate', args, undefined, canEvaluate);
 });
 it('chooses the helper before launching any client when the host is elevated', async () => {
   let directCalls = 0;

@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { BridgeReceipt, EgoBridge } from './bridge.ts';
-import { normalizeFailure } from './failures.ts';
+import { normalizeFailure, PAGE_SCRIPTS_DISABLED } from './failures.ts';
 import { isElevated } from './permissions.ts';
 export const HELPER_PROTOCOL = 4;
 export type HelperStatus = 'offline' | 'ready' | 'incompatible';
@@ -38,12 +38,15 @@ export class HelperBridge implements EgoBridge {
     await response.text();
     if (!response.ok) throw new Error(`Could not stop Ego helper: HTTP ${response.status}`);
   }
-  async run(operation: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<BridgeReceipt> {
+  async run(operation: string, args: Record<string, unknown>, signal?: AbortSignal, canEvaluate?: () => boolean): Promise<BridgeReceipt> {
+    const evaluate = operation === 'evaluate';
+    if (evaluate && canEvaluate?.() !== true) return PAGE_SCRIPTS_DISABLED;
     let endpoint: HelperEndpoint;
     try { endpoint = await readEndpoint(this.dir); }
     catch (error) { return { error: String(error), code: 'EGO_HELPER_UNAVAILABLE', uncertain: false }; }
     // Check availability before submitting any browser operation.
     const status = endpoint.protocol === HELPER_PROTOCOL ? await this.endpointStatus(endpoint) : 'incompatible';
+    if (evaluate && canEvaluate?.() !== true) return PAGE_SCRIPTS_DISABLED;
     if (status === 'incompatible') return { error: 'The Ego helper protocol is incompatible. Stop the old helper if running, regenerate its launcher and start the new helper.', code: 'EGO_HELPER_VERSION', uncertain: false };
     if (status === 'offline') return { error: 'The ordinary-permission Ego helper is not running. Start its launcher from File Explorer.', code: 'EGO_HELPER_UNAVAILABLE', uncertain: false };
     try {
@@ -51,7 +54,8 @@ export class HelperBridge implements EgoBridge {
       const timeout = AbortSignal.timeout(this.timeoutMs() + 5000);
       const response = await fetch(`http://127.0.0.1:${endpoint.port}/run`, {
         method: 'POST', headers: { authorization: `Bearer ${endpoint.token}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ operation, args }), signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        body: JSON.stringify({ operation, args: evaluate ? { ...args, allowPageScripts: true } : args }),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
       const receipt = await response.json() as BridgeReceipt;
       if (response.status === 400 && receipt?.error === 'Unsupported operation or arguments' && ['upload', 'download'].includes(operation)) {
@@ -68,17 +72,17 @@ export class AutoBridge implements EgoBridge {
   constructor(private readonly direct: EgoBridge, private readonly helper: EgoBridge, private readonly mode: 'auto' | 'direct' | 'helper', private readonly checkElevated = isElevated) {
     if (mode === 'helper') this.selected = 'helper';
   }
-  async run(operation: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<BridgeReceipt> {
+  async run(operation: string, args: Record<string, unknown>, signal?: AbortSignal, canEvaluate?: () => boolean): Promise<BridgeReceipt> {
     if (this.mode === 'auto' && !this.checkedElevation) {
       this.checkedElevation = true;
       try { if (await this.checkElevated()) this.selected = 'helper'; } catch { /* Ego remains the authority when the OS probe is unavailable. */ }
     }
-    if (this.selected === 'helper') return this.helper.run(operation, args, signal);
-    const receipt = normalizeFailure(await this.direct.run(operation, args, signal));
+    if (this.selected === 'helper') return this.helper.run(operation, args, signal, canEvaluate);
+    const receipt = normalizeFailure(await this.direct.run(operation, args, signal, canEvaluate));
     if (this.mode !== 'auto' || receipt.code !== 'EGO_CLIENT_ELEVATED') return receipt;
     // The explicit pre-execution rejection is the only automatic transport fallback.
     this.selected = 'helper';
-    const result = await this.helper.run(operation, args, signal);
+    const result = await this.helper.run(operation, args, signal, canEvaluate);
     if (result.code === 'EGO_HELPER_UNAVAILABLE') return { ...result, code: 'EGO_HELPER_REQUIRED', error: `${receipt.error}\nStart the ordinary-permission helper, then reconnect.` };
     return result;
   }

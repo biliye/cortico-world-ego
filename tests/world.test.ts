@@ -373,15 +373,21 @@ describe('contract and tools', () => {
 
     const content = 'Title from the managed fixture page';
     browser.next = { spaceId: 1, value: content };
+    const run = vi.spyOn(browser, 'run');
     const queueExternalEvents = vi.fn();
     const receipt = await rawCall('evaluate', args, { queueExternalEvents, callId: 'eval_call' });
     const event = events.at(-1)!;
-    expect(browser.calls.at(-1)).toMatchObject({ op: 'evaluate', args: { ...args, allowPageScripts: true } });
+    expect(run).toHaveBeenLastCalledWith('evaluate', expect.objectContaining(args), expect.any(AbortSignal), expect.any(Function));
+    expect(browser.calls.at(-1)?.args).not.toHaveProperty('allowPageScripts');
     expect(event).toMatchObject({ type: 'ego.result', origin: 'external', text: expect.stringContaining(content),
       meta: { tool: 'ego_evaluate', callId: 'eval_call' } });
     expect(receipt.text).toContain(String(event.meta?.resultId));
     expect(receipt.text).not.toContain(content);
     expect(queueExternalEvents.mock.calls).toEqual([[[event]]]);
+    browser.next = { code: 'EGO_PAGE_SCRIPTS_DISABLED', uncertain: false, error: 'Transport permission denied' };
+    expect(await rawCall('evaluate', args)).toMatchObject({ failed: true, text: 'Page JavaScript is disabled in the Ego settings.' });
+    expect(events.at(-1)).toBe(event);
+    expect(world.status().connected).toBe(true);
   });
   it('revokes a cached evaluate handler before a queued call reaches the bridge', async () => {
     cfg.allowPageScripts = true;

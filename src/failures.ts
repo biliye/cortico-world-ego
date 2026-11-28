@@ -1,5 +1,11 @@
 import type { BridgeReceipt } from './bridge.ts';
 
+export const PAGE_SCRIPTS_DISABLED = {
+  error: 'Page JavaScript is disabled in the Ego settings.',
+  code: 'EGO_PAGE_SCRIPTS_DISABLED',
+  uncertain: false,
+} as const;
+
 export function isLauncherAppNotFound(stderr: string): boolean {
   return /^[ \t]*Failed to start ego lite: cannot find the app for \S/im.test(stderr);
 }

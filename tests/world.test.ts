@@ -388,7 +388,7 @@ describe('contract and tools', () => {
     const disabled = await rawCall('evaluate', args);
     expect(disabled).toMatchObject({ failed: true, text: expect.stringContaining('Page JavaScript is disabled in the Ego settings.') });
     expect(disabled.text).toContain('允许 Coo 执行页内 JavaScript');
-    expect(disabled.text).toContain('Ego 浏览器 → 配置');
+    expect(disabled.text).toContain('Ego 浏览器 → 配置 (Ego Browser → Config)');
     expect(disabled.text).toContain('重载系统前缀');
     expect(events.at(-1)).toBe(event);
     expect(world.status().connected).toBe(true);

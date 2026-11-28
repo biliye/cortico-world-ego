@@ -36,7 +36,7 @@ beforeEach(async () => {
   } };
   vi.stubGlobal('taskSpace', async () => task);
 });
-afterEach(async () => { vi.unstubAllGlobals(); if (!dir.startsWith(join(process.cwd(), '.test-data-'))) throw new Error('Unsafe cleanup'); await rm(dir, { recursive: true, force: true }); });
+afterEach(async () => { vi.useRealTimers(); vi.unstubAllGlobals(); if (!dir.startsWith(join(process.cwd(), '.test-data-'))) throw new Error('Unsafe cleanup'); await rm(dir, { recursive: true, force: true }); });
 it('requires explicit opt-in before touching the Space and evaluates in the managed page when allowed', async () => {
   const findSpace = vi.fn(async () => task);
   vi.stubGlobal('taskSpace', findSpace);
@@ -65,6 +65,7 @@ it('attaches only iframe targets descending from the managed page and detaches i
   expect(calls.some(c => c.method === 'Target.detachFromTarget')).toBe(true);
 });
 function bilibiliWatchFixture() {
+  vi.useFakeTimers();
   const location = new URL('https://www.bilibili.com/video/BV1xx');
   task.tabs = async () => [{ label: 'p1', openedBy: 'agent', url: location.href }];
   page.url = async () => location.href;
@@ -78,7 +79,7 @@ function bilibiliWatchFixture() {
   const disconnect = vi.fn(() => { order.push('disconnect'); });
   let deliver!: (url: string) => void;
   const window = { __INITIAL_STATE__: { videoData: { cid: 42, aid: 1 } } };
-  const context = createContext({ URL, location, window, fetch, AbortSignal, TextDecoder,
+  const context = createContext({ URL, location, window, fetch, AbortSignal, TextDecoder, Date, setTimeout, clearTimeout,
     performance: { getEntriesByType: () => [{ name: first }] }, PerformanceObserver: class {
     constructor(callback: (list: { getEntries(): { name: string }[] }) => void) {
       deliver = url => callback({ getEntries: () => [{ name: url }] });
@@ -90,8 +91,9 @@ function bilibiliWatchFixture() {
   page.evaluate = (fn: string | Function, args: unknown) =>
     runInContext(typeof fn === 'string' ? fn : `(${fn.toString()})(${JSON.stringify(args)})`, context);
   const cdp = page.cdp;
-  page.cdp = async (method: string, params: unknown) => {
+  page.cdp = async (method: string, params: { contextId?: number; expression?: string }) => {
     if (method !== 'Runtime.evaluate') return cdp(method, params);
+    if (params.contextId === undefined) return runInContext(params.expression!, context);
     order.push('video');
     return { result: { value: { found: true, paused: false, time: 412, image: { base64: 'anBlZw==', mime: 'image/jpeg' } } } };
   };
@@ -121,8 +123,52 @@ it('disconnects and clears the Bilibili segment index before handing off', async
     expect(fixture.index()).toBeUndefined();
     expect(fixture.disconnect).toHaveBeenCalledOnce();
   });
-  expect(await execute({ operation: 'handoff', args: {} })).toMatchObject({ value: { handedOff: true } });
+  task.tabs = vi.fn().mockRejectedValue(new Error('Cannot enumerate tabs'));
+  expect(await execute({ operation: 'handoff', args: { page: 'p1' } })).toMatchObject({ value: { handedOff: true } });
+  expect(task.tabs).not.toHaveBeenCalled();
   fixture.deliver(fixture.second);
+  expect(index?.size).toBe(0);
+});
+it('hands off after the cleanup budget even if the watched page is stuck', async () => {
+  vi.useFakeTimers();
+  page.cdp = vi.fn(() => new Promise(() => {}));
+  task.handOff = vi.fn();
+  const result = execute({ operation: 'handoff', args: { page: 'p1' } });
+  await vi.advanceTimersByTimeAsync(999);
+  expect(task.handOff).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await result).toMatchObject({ value: { handedOff: true } });
+  expect(task.handOff).toHaveBeenCalledOnce();
+  expect(page.cdp).toHaveBeenCalledWith('Runtime.evaluate', expect.anything(), { timeout: 1000 });
+});
+it('renews only during an active watch and expires after direct takeover without page commands', async () => {
+  const fixture = bilibiliWatchFixture();
+  const args = { page: 'p1', action: 'sample', collecting: true, renewDanmakuWatch: true, danmaku: false };
+  await fixture.start();
+  fixture.deliver(fixture.first);
+  const index = fixture.index();
+  await vi.advanceTimersByTimeAsync(12_000);
+  expect(await execute({ operation: 'video', args })).toMatchObject({ value: { found: true } });
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(fixture.index()).toBe(index);
+  vi.stubGlobal('taskSpace', async () => { throw Object.assign(new Error('Operator took control'), { code: 'EGO_TASK_SPACE_USER_IN_CONTROL' }); });
+  page.evaluate = vi.fn();
+  expect(await execute({ operation: 'video', args })).toMatchObject({ code: 'EGO_TASK_SPACE_USER_IN_CONTROL' });
+  expect(page.evaluate).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(10_000);
+  fixture.deliver(fixture.second);
+  expect(fixture.disconnect).toHaveBeenCalledOnce();
+  expect(fixture.index()).toBeUndefined();
+  expect(index?.size).toBe(0);
+});
+it('drops a request arriving past the watch deadline even when the browser delays timers', async () => {
+  const fixture = bilibiliWatchFixture();
+  await fixture.start();
+  const index = fixture.index();
+  vi.setSystemTime(Date.now() + 20_001);
+  fixture.deliver(fixture.second);
+  expect(fixture.disconnect).toHaveBeenCalledOnce();
+  expect(fixture.index()).toBeUndefined();
   expect(index?.size).toBe(0);
 });
 it('uses the current resource snapshot for a standalone look without a lasting observer', async () => {

@@ -1393,6 +1393,24 @@ describe('video observation lifetime', () => {
     await advance(15000); expect(deferred).toHaveLength(5);
     for (const scene of deferred.slice(1)) expect(scene.render()).not.toBe(null);
   });
+  it('only renews the Bilibili observer while scenes wait and passes the watched page to handoff', async () => {
+    cfg.video.smoothWatch = false;
+    const run = browser.run.bind(browser);
+    browser.run = async (op, args) => {
+      const result = await run(op, args);
+      if (args.action === 'play' && args.resetFrames) result.value.renewDanmakuWatch = true;
+      return result;
+    };
+    vi.useFakeTimers(); await call('video', { page: 'p1', action: 'watch', danmaku: false });
+    await advance(60000);
+    expect(deferred).toHaveLength(4);
+    const count = browser.calls.length;
+    await advance(30000);
+    expect(browser.calls.slice(count)).toHaveLength(6);
+    expect(browser.calls.slice(count).every(call => call.args.action === 'watch-renew')).toBe(true);
+    await call('handoff');
+    expect(browser.calls.at(-1)).toMatchObject({ op: 'handoff', args: { page: 'p1' } });
+  });
   it('does not resume playback from backlog delivery after an explicit pause', async () => {
     cfg.video.smoothWatch = false;
     vi.useFakeTimers(); await call('video', { page: 'p1', action: 'watch' }); await advance(60000);

@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 
 const PLAYBACK_IFRAME_BUDGET_MS = 2000;
+const HANDOFF_CLEANUP_BUDGET_MS = 1000;
 
 function errorCode(error) {
   for (let e = error, i = 0; e && i < 5; e = e.cause, i++) {
@@ -25,6 +26,19 @@ function isBilibili(hostname) {
 async function watchBilibiliDanmaku(page, action) {
   try { await page.evaluate(bilibiliDanmakuRequests, action); }
   catch (error) { if (errorCode(error)?.startsWith('EGO_TASK_') || error.mayHaveLateEffects) throw error; }
+}
+async function cleanupBeforeHandoff(task, pageLabel) {
+  if (!pageLabel) return;
+  let timer;
+  try {
+    const cleanup = task.page(pageLabel).cdp('Runtime.evaluate', {
+      expression: `(${bilibiliDanmakuRequests})('stop')`,
+      returnByValue: true,
+    }, { timeout: HANDOFF_CLEANUP_BUDGET_MS });
+    const deadline = new Promise(resolve => { timer = setTimeout(resolve, HANDOFF_CLEANUP_BUDGET_MS); });
+    await Promise.race([cleanup, deadline]);
+  } catch { /* The page-side lease expires even if cleanup fails. */ }
+  finally { clearTimeout(timer); }
 }
 export async function execute({ operation, args }) {
   if (operation === 'evaluate' && args.allowPageScripts !== true) {
@@ -76,9 +90,7 @@ export async function execute({ operation, args }) {
       } else value = pages;
     }
     else if (operation === 'handoff') {
-      // Disconnect before handing off. An unavailable page must not prevent takeover.
-      const pages = (await task.tabs()).filter(tab => tab.label && isBilibili(new URL(tab.url ?? 'about:blank').hostname));
-      await Promise.allSettled(pages.map(tab => task.page(tab.label).evaluate(bilibiliDanmakuRequests, 'stop')));
+      await cleanupBeforeHandoff(task, args.page);
       await task.handOff(); value = { handedOff: true };
     }
     else if (operation === 'finish') { value = await task.finish({ keep: [] }); }
@@ -122,14 +134,19 @@ export async function execute({ operation, args }) {
           if (entry.openedBy !== 'agent') throw new Error('This page is user-owned; it cannot be closed by this World.');
           await page.close(); value = { closed: args.page }; break;
         case 'video': {
-          if (isBilibili(new URL(entry.url ?? 'about:blank').hostname)) {
-            if (args.action === 'play' && args.collecting && args.resetFrames) await watchBilibiliDanmaku(page, 'start');
+          const bilibili = isBilibili(new URL(entry.url || 'about:blank').hostname);
+          const startingWatch = args.action === 'play' && args.collecting && args.resetFrames;
+          if (bilibili) {
             if (args.action === 'watch-stop' || args.action === 'seek' || (args.action === 'pause' && !args.preserveFrames)) {
               await watchBilibiliDanmaku(page, 'stop');
+            } else if (startingWatch || args.renewDanmakuWatch) {
+              await watchBilibiliDanmaku(page, 'start');
             }
           }
-          if (args.action === 'watch-stop') break;
-          value = await runVideo(task, page, args); break;
+          if (args.action === 'watch-stop' || args.action === 'watch-renew') break;
+          value = await runVideo(task, page, args);
+          if (bilibili && startingWatch && value.found) value.renewDanmakuWatch = true;
+          break;
         }
         case 'bilibili': value = await page.evaluate(args.action === 'comments' ? bilibiliComments : bilibiliQuery, args); break;
         default: throw new Error(`Unsupported operation ${operation}`);

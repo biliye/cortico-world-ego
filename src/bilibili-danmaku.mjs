@@ -46,20 +46,19 @@ export function decodeDanmakuSegment(buf) {
 
 /** Watch keeps an index when Resource Timing fills. A standalone look takes a snapshot. */
 export function bilibiliDanmakuRequests(action = 'read') {
-  const watch = window.__corticoEgoDanmakuRequests;
-  if (action === 'stop') {
+  const release = watch => {
+    if (window.__corticoEgoDanmakuRequests !== watch) return;
     delete window.__corticoEgoDanmakuRequests;
-    watch?.observer?.disconnect();
-    watch?.urls.clear();
-    return;
+    clearTimeout(watch.timer);
+    watch.observer?.disconnect();
+    watch.urls.clear();
+  };
+  let watch = window.__corticoEgoDanmakuRequests;
+  if (watch && (action === 'stop' || !(Date.now() < watch.expiresAt))) {
+    release(watch);
+    watch = undefined;
   }
-  if (watch?.observer) {
-    if (action === 'read') {
-      watch.remember(watch.observer.takeRecords());
-      return watch.urls;
-    }
-    return;
-  }
+  if (action === 'stop') return;
   const urls = new Map();
   const remember = entries => {
     for (const entry of entries) {
@@ -78,15 +77,31 @@ export function bilibiliDanmakuRequests(action = 'read') {
     }
   };
   if (action === 'read') {
+    if (watch) {
+      watch.remember(watch.observer.takeRecords());
+      return watch.urls;
+    }
     remember(performance.getEntriesByType('resource'));
     return urls;
   }
-  if (typeof PerformanceObserver === 'function') {
+  if (!watch && typeof PerformanceObserver === 'function') {
     const observer = new PerformanceObserver(list => {
-      if (window.__corticoEgoDanmakuRequests?.observer === observer) remember(list.getEntries());
+      const current = window.__corticoEgoDanmakuRequests;
+      if (current?.observer !== observer) return;
+      if (Date.now() >= current.expiresAt) release(current);
+      else remember(list.getEntries());
     });
     observer.observe({ type: 'resource', buffered: true });
-    window.__corticoEgoDanmakuRequests = { urls, observer, remember };
+    watch = window.__corticoEgoDanmakuRequests = { urls, observer, remember };
+  }
+  if (watch) {
+    // If the host loses control, it can no longer run cleanup in this page.
+    // Reject records past the deadline even when the browser delays timers in a background tab.
+    const leaseMs = 20_000;
+    clearTimeout(watch.timer);
+    const expiresAt = watch.expiresAt = Date.now() + leaseMs;
+    const current = watch;
+    watch.timer = setTimeout(() => { if (current.expiresAt === expiresAt) release(current); }, leaseMs);
   }
 }
 

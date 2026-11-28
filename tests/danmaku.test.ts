@@ -48,6 +48,7 @@ it('reports unavailable requests and preserves actual network failure instead of
   expect(await bilibiliDanmaku({ time: 15, since: 0 }, decodeDanmakuSegment, selectDanmaku)).toMatchObject({ status: 'unavailable', errors: ['CORS blocked'] });
 });
 it('reads new Bilibili segments even when the page resource timeline stops growing', async () => {
+  vi.useFakeTimers();
   const f = fixture([url(123)], segment([[1n, 10, '第一段'], [2n, 410, '第二段'], [3n, 745, '第三段']]));
   const buffered = [{ name: url(123) }];
   const observe = vi.fn();

@@ -385,7 +385,11 @@ describe('contract and tools', () => {
     expect(receipt.text).not.toContain(content);
     expect(queueExternalEvents.mock.calls).toEqual([[[event]]]);
     browser.next = { code: 'EGO_PAGE_SCRIPTS_DISABLED', uncertain: false, error: 'Transport permission denied' };
-    expect(await rawCall('evaluate', args)).toMatchObject({ failed: true, text: 'Page JavaScript is disabled in the Ego settings.' });
+    const disabled = await rawCall('evaluate', args);
+    expect(disabled).toMatchObject({ failed: true, text: expect.stringContaining('Page JavaScript is disabled in the Ego settings.') });
+    expect(disabled.text).toContain('允许 Coo 执行页内 JavaScript');
+    expect(disabled.text).toContain('Ego 浏览器 → 配置');
+    expect(disabled.text).toContain('重载系统前缀');
     expect(events.at(-1)).toBe(event);
     expect(world.status().connected).toBe(true);
   });
@@ -400,7 +404,7 @@ describe('contract and tools', () => {
     cfg.allowPageScripts = false;
     expect(world.tools().map(t => t.name)).not.toContain('ego_evaluate');
     for (const result of [await pending, await cached.handler(args, ctx)]) {
-      expect(result).toMatchObject({ failed: true, text: 'Page JavaScript is disabled in the Ego settings.' });
+      expect(result).toMatchObject({ failed: true, text: expect.stringContaining('允许 Coo 执行页内 JavaScript') });
     }
     expect(browser.calls).toHaveLength(count);
     expect(ctx.queueExternalEvents).not.toHaveBeenCalled();

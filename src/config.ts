@@ -32,8 +32,8 @@ export function egoConfigGroup(language = 'zh'): ConfigGroup {
     'worlds.ego.allowPageScripts': prop('boolean', '允许 Coo 执行页内 JavaScript', 'Allow Coo to run JavaScript in pages', {
       'x-hot': true,
       description: zh
-        ? '默认关闭。开启后在「提示词」页重载系统前缀，Coo 即可在 Ego 管理的网页中使用该页的登录态执行 JavaScript。保存关闭设置后，尚未派发的脚本会被拒绝。'
-        : 'Off by default. After enabling, reload the system prefix on the Prompts page to let Coo run JavaScript in managed Ego pages with their signed-in access. Saving this setting off blocks scripts that have yet to be dispatched.',
+        ? '默认关闭。开启后，Coo 可以在网页上完成普通点击、填表做不到的复杂操作，包括在你已登录的页面上操作。打开并保存后，到「提示词」页点击「重载系统前缀」。关闭并保存后，Coo 就不能再发起这类操作。'
+        : 'Off by default. Turn this on to let Coo handle complex steps that ordinary clicks and form filling cannot, including on pages where you are signed in. After saving, choose Reload system prefix on the Prompts page. Turn it off and save to block new operations of this kind.',
     }),
     'worlds.ego.restoreMinimized': prop('boolean', '截图时恢复最小化的 Ego 窗口', 'Restore minimized Ego window for screenshots', { 'x-hot': true, description: zh ? 'Ego 在最小化时无法截图。启用后恢复窗口；截图会选中目标页，不额外置顶。' : 'Ego cannot screenshot a minimized window. Restore it when enabled; screenshots select the target page without an extra foreground request.' }),
     'worlds.ego.video.smoothWatch': prop('boolean', '流畅陪看', 'Smooth watch', { 'x-hot': true, description: zh ? '默认开启。陪看时继续播放，投递积压时优先保留最近的画面。关闭后可暂歇播放以保留采样。下次开始陪看时生效。' : 'On by default. Keep playing during observation and retain the most recent scenes when delivery falls behind. Turn off to pause as needed to preserve sampling. Applies to the next watch.' }),

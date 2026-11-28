@@ -19,6 +19,7 @@ import type { SearchRequest } from './search-http.ts';
 import { SEARCH_SECRETS, isWebSearchProvider, validateSearchSettings, type SearchSettings } from './search-settings.ts';
 const ENV_PROMPT_FILE = fileURLToPath(new URL('./ENV_PROMPT.md', import.meta.url));
 const RESULT_SESSION_REQUIRED = 'This session cannot receive Ego result events. Use this tool in the main session.';
+const PAGE_SCRIPTS_HELP = 'Page JavaScript is disabled in the Ego settings. If the task needs it, ask the operator to enable and save “允许 Coo 执行页内 JavaScript” (“Allow Coo to run JavaScript in pages”) in Ego 浏览器 → 配置 (Ego Browser → Configuration), then click “重载系统前缀” (Reload system prefix) on the Prompts page.';
 const UPLOAD_RETENTION_MS = 24 * 60 * 60 * 1000;
 const DOWNLOAD_EXTENSIONS: Readonly<Record<string, string>> = {
   'image/jpeg': '.jpg', 'image/png': '.png', 'image/gif': '.gif', 'image/webp': '.webp',
@@ -552,7 +553,7 @@ export class EgoWorld implements World {
     const canEvaluate = operation === 'evaluate' ? () => this.options.cfg.allowPageScripts === true : undefined;
     // The session can keep a stale handler, including while a command is queued.
     if (canEvaluate && !canEvaluate()) {
-      throw new BrowserCommandError(PAGE_SCRIPTS_DISABLED.error, PAGE_SCRIPTS_DISABLED.error, true);
+      throw new BrowserCommandError(PAGE_SCRIPTS_DISABLED.error, PAGE_SCRIPTS_HELP, true);
     }
     const diagnostic = this.isEvaluationDiagnostic(operation);
     if (this.saved.halted && !operatorResume && !diagnostic) throw new BrowserCommandError(`Ego paused: ${this.saved.reason}`, this.pausedToolMessage(), true);
@@ -568,7 +569,7 @@ export class EgoWorld implements World {
       throw new BrowserCommandError(String(error), 'Ego command failed (EGO_OPERATION_FAILED). Check the browser and the World panel before retrying.');
     }
     if (receipt.code === PAGE_SCRIPTS_DISABLED.code) {
-      throw new BrowserCommandError(PAGE_SCRIPTS_DISABLED.error, PAGE_SCRIPTS_DISABLED.error, true);
+      throw new BrowserCommandError(PAGE_SCRIPTS_DISABLED.error, PAGE_SCRIPTS_HELP, true);
     }
     // A failed diagnostic cannot erase, weaken or replace the original uncertain stop.
     if (diagnostic && (receipt.error || receipt.uncertain || receipt.spaceId !== this.saved.spaceId)) {

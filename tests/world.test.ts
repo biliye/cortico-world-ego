@@ -354,17 +354,16 @@ afterEach(async () => { vi.useRealTimers(); await world.stop(); if (!dir.startsW
 describe('contract and tools', () => {
   it('matches self-description and declares all actually emitted events', () => {
     const defaultTools = world.tools().map(t => t.name);
-    expect(defaultTools).not.toContain('ego_evaluate');
-    expect(EGO.defaults().allowPageScripts).toBe(false);
-    cfg.allowPageScripts = true;
-    expect(world.tools().map(t => t.name)).toEqual(EGO.describe!.tools.map(t => t.name));
-    expect(world.tools().map(t => t.name).filter(name => name !== 'ego_evaluate')).toEqual(defaultTools);
+    expect(EGO.defaults().allowPageScripts).toBe(true);
+    expect(defaultTools).toEqual(EGO.describe!.tools.map(t => t.name));
+    cfg.allowPageScripts = false;
+    expect(world.tools().map(t => t.name)).toEqual(defaultTools.filter(name => name !== 'ego_evaluate'));
     expect(events[0]).toMatchObject({ type: 'ego.state', origin: 'internal' });
     expect(EGO.describe!.events.map(e => e.type)).toEqual(['ego.result', 'ego.state', 'ego.video.state', 'ego.video.scene']);
     expect(EGO.defaults().enabled).toBe(false);
   });
-  it('delivers opted-in evaluation results as external events and rejects caller-provided permission', async () => {
-    cfg.allowPageScripts = true;
+  it('delivers results by default for old config missing the switch and rejects caller-provided permission', async () => {
+    delete cfg.allowPageScripts;
     const args = { page: 'p1', expression: 'document.title' };
     const count = browser.calls.length;
     const rejected = await rawCall('evaluate', { ...args, allowPageScripts: true });

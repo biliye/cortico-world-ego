@@ -7,7 +7,7 @@ export interface EgoConfigSection {
   requestTimeoutMs: number;
   maxChars: number;
   restoreMinimized: boolean;
-  allowPageScripts: boolean;
+  allowPageScripts?: boolean;
   connectionMode: 'auto' | 'direct' | 'helper';
   helperDir: string;
   video: { intervalMs: number; maxFrames: number; frameWidth: number; danmaku: boolean; smoothWatch?: boolean };
@@ -15,7 +15,7 @@ export interface EgoConfigSection {
 }
 export const EGO_DEFAULTS: EgoConfigSection = {
   enabled: false, cliFile: 'ego-browser', spaceName: '', requestTimeoutMs: 45000, maxChars: 16000, restoreMinimized: true,
-  connectionMode: 'auto', helperDir: '', allowPageScripts: false,
+  connectionMode: 'auto', helperDir: '', allowPageScripts: true,
   video: { intervalMs: 15000, maxFrames: 4, frameWidth: 640, danmaku: true, smoothWatch: true },
   search: structuredClone(DEFAULT_SEARCH_SETTINGS),
 };
@@ -32,8 +32,8 @@ export function egoConfigGroup(language = 'zh'): ConfigGroup {
     'worlds.ego.allowPageScripts': prop('boolean', '允许 Coo 执行页内 JavaScript', 'Allow Coo to run JavaScript in pages', {
       'x-hot': true,
       description: zh
-        ? '默认关闭。开启后，Coo 可以在网页上完成普通点击、填表做不到的复杂操作，包括在你已登录的页面上操作。打开并保存后，到「提示词」页点击「重载系统前缀」。关闭并保存后，Coo 就不能再发起这类操作。'
-        : 'Off by default. Turn this on to let Coo handle complex steps that ordinary clicks and form filling cannot, including on pages where you are signed in. After saving, choose Reload system prefix on the Prompts page. Turn it off and save to block new operations of this kind.',
+        ? '默认开启。Coo 可以在受管网页上完成普通点击、填表做不到的复杂操作，包括在你已登录的页面上操作。关闭并保存会阻止新脚本。重新开启后，可到「提示词」页点击「重载系统前缀」来刷新当前会话的工具。'
+        : 'On by default. Coo can handle complex steps in managed pages, including pages where you are signed in. Turn it off and save to block new scripts. After turning it back on, choose Reload system prefix on the Prompts page to refresh the current session’s tools.',
     }),
     'worlds.ego.restoreMinimized': prop('boolean', '截图时恢复最小化的 Ego 窗口', 'Restore minimized Ego window for screenshots', { 'x-hot': true, description: zh ? 'Ego 在最小化时无法截图。启用后恢复窗口；截图会选中目标页，不额外置顶。' : 'Ego cannot screenshot a minimized window. Restore it when enabled; screenshots select the target page without an extra foreground request.' }),
     'worlds.ego.video.smoothWatch': prop('boolean', '流畅陪看', 'Smooth watch', { 'x-hot': true, description: zh ? '默认开启。陪看时继续播放，投递积压时优先保留最近的画面。关闭后可暂歇播放以保留采样。下次开始陪看时生效。' : 'On by default. Keep playing during observation and retain the most recent scenes when delivery falls behind. Turn off to pause as needed to preserve sampling. Applies to the next watch.' }),

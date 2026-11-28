@@ -345,7 +345,7 @@
     },
     {
       "name": "ego_evaluate",
-      "description": "Run JavaScript in a managed page and return JSON. Requires the operator to enable page scripts. Page-only APIs. Use ego_wait for delays; evaluation is limited to about 15 seconds. Browser data arrives in the matching external ego.result event.",
+      "description": "Run JavaScript in a managed page and return JSON. Page scripts are enabled by default and can be disabled in Ego settings. Page-only APIs. Use ego_wait for delays. Evaluation is limited to about 15 seconds. Browser data arrives in the matching external ego.result event.",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -369,8 +369,8 @@
         "snapshot"
       ],
       "summary": {
-        "zh": "用户开启后，可在受管网页中使用该页的登录态执行任意 JavaScript。默认关闭。",
-        "en": "Run arbitrary JavaScript with the managed page’s signed-in access when enabled by the operator. Off by default."
+        "zh": "在受管网页中使用该页的登录态执行任意 JavaScript。默认开启，可在 Ego 配置中关闭。",
+        "en": "Run arbitrary JavaScript with the managed page’s signed-in access. On by default. The operator can disable it in Ego settings."
       }
     },
     {

@@ -7,7 +7,7 @@ import type { EventOrigin, ToolCallContext, ToolDef, ToolOutcome, World, WorldHo
 import { mimeOfHandle } from 'cortico/core/blobs.ts';
 import { nowIso } from 'cortico/core/util.ts';
 import { CliBridge, type EgoBridge, type BridgeReceipt, type EvaluationTimeout } from './bridge.ts';
-import { bounded, egoConfigGroup, type EgoConfigSection } from './config.ts';
+import { EGO_DEFAULTS, bounded, egoConfigGroup, type EgoConfigSection } from './config.ts';
 import { EGO_TOOL_DECLS } from './tools.ts';
 import { AutoBridge, HelperBridge, type HelperStatus } from './helper-bridge.ts';
 import { prepareHelperLauncher } from './helper-launcher.ts';
@@ -115,8 +115,12 @@ export class EgoWorld implements World {
     }
   }
   envPromptVars(): Record<string, string> { return { 'ego.spaceName': this.spaceName }; }
+  private pageScriptsEnabled(): boolean {
+    const { allowPageScripts = EGO_DEFAULTS.allowPageScripts } = this.options.cfg;
+    return allowPageScripts === true;
+  }
   tools(): ToolDef[] {
-    const specs = this.options.cfg.allowPageScripts === true
+    const specs = this.pageScriptsEnabled()
       ? EGO_TOOL_DECLS : EGO_TOOL_DECLS.filter(spec => spec.name !== 'ego_evaluate');
     return specs.map(spec => {
       if (spec.name === 'ego_search') return { ...spec, interruptible: true, handler: (args, ctx) => this.searchPublic(args, ctx) };
@@ -550,7 +554,7 @@ export class EgoWorld implements World {
     } finally { if (automatic) this.recoveringSpace = false; }
   }
   private async command(operation: string, args: Record<string, unknown>, signal?: AbortSignal, operatorResume = false, byName = false): Promise<any> {
-    const canEvaluate = operation === 'evaluate' ? () => this.options.cfg.allowPageScripts === true : undefined;
+    const canEvaluate = operation === 'evaluate' ? () => this.pageScriptsEnabled() : undefined;
     // The session can keep a stale handler, including while a command is queued.
     if (canEvaluate && !canEvaluate()) {
       throw new BrowserCommandError(PAGE_SCRIPTS_DISABLED.error, PAGE_SCRIPTS_HELP, true);

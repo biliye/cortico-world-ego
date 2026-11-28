@@ -64,6 +64,29 @@ it('attaches only iframe targets descending from the managed page and detaches i
   expect(calls.filter(c => c.method === 'Target.attachToTarget').map(c => c.params.targetId)).toEqual(['owned-child']);
   expect(calls.some(c => c.method === 'Target.detachFromTarget')).toBe(true);
 });
+it('observes Bilibili danmaku from the start of an enabled watch, before playback', async () => {
+  const location = new URL('https://www.bilibili.com/video/BV1xx');
+  task.tabs = async () => [{ label: 'p1', openedBy: 'agent', url: location.href }];
+  const order: string[] = [];
+  const observe = vi.fn(() => { order.push('observe'); });
+  const context = createContext({ URL, window: {}, PerformanceObserver: class {
+    observe = observe;
+    takeRecords() { return []; }
+  } });
+  page.evaluate = (script: string) => runInContext(script, context);
+  const cdp = page.cdp;
+  page.cdp = async (method: string, params: unknown) => {
+    if (method !== 'Runtime.evaluate') return cdp(method, params);
+    order.push('play');
+    return { result: { value: { found: true, paused: false } } };
+  };
+  const start = (danmaku: boolean) => execute({ operation: 'video', args: { page: 'p1', action: 'play', collecting: true, danmaku } });
+  expect(await start(false)).toMatchObject({ value: { found: true } });
+  expect(order).toEqual(['play']);
+  order.length = 0;
+  expect(await start(true)).toMatchObject({ value: { found: true } });
+  expect(order).toEqual(['observe', 'play']);
+});
 it.each([true, false])('returns smooth scenes and later Bilibili subtitles regardless of danmaku: %s', async danmaku => {
   const location = new URL('https://www.bilibili.com/video/BV1xx');
   let respond!: (value: Response) => void;

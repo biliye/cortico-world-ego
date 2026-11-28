@@ -1,6 +1,6 @@
 /** Executed by the official ego-browser Node runtime, whose helpers are globals. */
 import { videoOperation } from './video-page.mjs';
-import { bilibiliDanmaku, decodeDanmakuSegment } from './bilibili-danmaku.mjs';
+import { bilibiliDanmaku, decodeDanmakuSegment, observeBilibiliDanmaku } from './bilibili-danmaku.mjs';
 import { bilibiliComments } from './bilibili-comments.mjs';
 import { douyinDanmaku } from './douyin-danmaku.mjs';
 import { selectDanmaku } from './danmaku-selection.mjs';
@@ -108,7 +108,15 @@ export async function execute({ operation, args }) {
         case 'close':
           if (entry.openedBy !== 'agent') throw new Error('This page is user-owned; it cannot be closed by this World.');
           await page.close(); value = { closed: args.page }; break;
-        case 'video': value = await runVideo(task, page, args); break;
+        case 'video': {
+          if (args.action === 'play' && args.collecting && args.danmaku !== false &&
+              /(^|\.)bilibili\.com$/.test(new URL(entry.url ?? 'about:blank').hostname)) {
+            // Start observing before the player can issue requests for the next segment.
+            try { await page.evaluate(`(() => { (${observeBilibiliDanmaku})(); })()`); }
+            catch (error) { if (errorCode(error)?.startsWith('EGO_TASK_') || error.mayHaveLateEffects) throw error; }
+          }
+          value = await runVideo(task, page, args); break;
+        }
         case 'bilibili': value = await page.evaluate(args.action === 'comments' ? bilibiliComments : bilibiliQuery, args); break;
         default: throw new Error(`Unsupported operation ${operation}`);
       }
@@ -205,7 +213,7 @@ async function runVideo(task, page, args) {
   const bilibili = /(^|\.)bilibili\.com$/.test(hostname);
   const douyin = /(^|\.)douyin\.com$/.test(hostname);
   const danmakuReader = args.danmaku === false ? null : bilibili
-    ? `range => (${bilibiliDanmaku})(range, ${decodeDanmakuSegment}, ${selectDanmaku})`
+    ? `range => (${bilibiliDanmaku})(range, ${decodeDanmakuSegment}, ${selectDanmaku}, ${observeBilibiliDanmaku})`
     : douyin ? `range => (${douyinDanmaku})(range, ${selectDanmaku})` : null;
   if (bilibili || danmakuReader) {
     const range = { time: state.time, since: args.since <= state.time ? args.since : Math.max(0, state.time - 15) };

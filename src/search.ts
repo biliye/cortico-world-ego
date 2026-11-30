@@ -312,8 +312,11 @@ export class EgoSearch {
     if (data.no !== 0 || !Array.isArray(posts)) throw new Error('Tieba search response was unsuccessful.');
     const phrase = normalized(query);
     const contextPhrase = normalized(context);
-    const contextWords = [...new Set(Array.from(tiebaContextSegmenter.segment(context))
-      .filter(part => part.isWordLike).map(part => normalized(part.segment)).filter(word => word.length >= 2))];
+    const terms = context.split(/[\s\p{P}]+/u);
+    for (const part of tiebaContextSegmenter.segment(context)) {
+      if (part.isWordLike) terms.push(part.segment);
+    }
+    const contextWords = [...new Set(terms.map(normalized).filter(word => word.length >= 2))];
     const examples = new Map<string, { hit: SearchResult; score: number }>();
     for (const value of posts) {
       const post = row(value);

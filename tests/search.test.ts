@@ -186,6 +186,22 @@ describe('public search', () => {
     }
   });
 
+  it.each(['原神 璃月', '原神、璃月'])('keeps separate Chinese names in Tieba context (%s)', async context => {
+    const request = vi.fn<SearchRequest>(async () => ({ no: 0, data: { post_list: [
+      { tid: '1', title: '看电影破防了' },
+      { tid: '2', title: '看到期末成绩破防了' },
+      { tid: '3', title: '加班破防了' },
+      { tid: '4', title: '原神这段剧情好感人', content: '走到璃月港听完那段对话，我直接破防。' },
+    ] } }));
+    const search = new EgoSearch({ settings: clean, request });
+    const outcome = await search.search({ query: '破防', context, mode: 'meme', source: 'meme:tieba' }, AbortSignal.timeout(1000));
+    expect(outcome).toMatchObject({
+      usageExamples: [
+        { url: 'https://tieba.baidu.com/p/4' }, { url: 'https://tieba.baidu.com/p/1' }, { url: 'https://tieba.baidu.com/p/2' },
+      ],
+    });
+  });
+
   it('accepts a standalone initialism, sends only that word, and keeps community sources out of web mode', async () => {
     const request = vi.fn<SearchRequest>(async () => [
       { name: 'unrelated', trans: ['其他'] },

@@ -84,6 +84,121 @@ describe('public search', () => {
     expect(request).toHaveBeenCalledTimes(2);
   });
 
+  it('starts web providers concurrently and deduplicates links with both attributions', async () => {
+    const settings = clean();
+    settings.parallelWeb = true;
+    const request = vi.fn<SearchRequest>(async url => {
+      if (url.hostname === tavily) {
+        return { results: [
+          { title: 'Shared', url: 'https://example.org/shared#tavily' },
+          { title: 'Tavily only', url: 'https://example.org/tavily' },
+        ] };
+      }
+      return { results: [
+        { title: 'DeepSeek only', url: 'https://example.org/deepseek' },
+        { title: 'Shared copy', url: 'https://example.org/shared#deepseek' },
+      ] };
+    });
+    const search = new EgoSearch({ settings: () => settings, request, secret: keyByName });
+    const pending = search.search({ query }, AbortSignal.timeout(1000));
+    expect(request.mock.calls.map(([url]) => url.hostname)).toEqual([tavily, deepseek]);
+    expect(await pending).toMatchObject({
+      status: 'available', mode: 'web',
+      results: [
+        { title: 'Shared', sources: ['Tavily', 'DeepSeek'] },
+        { title: 'DeepSeek only', sources: ['DeepSeek'] },
+        { title: 'Tavily only', sources: ['Tavily'] },
+      ],
+      attempts: [{ id: 'tavily', status: 'matched' }, { id: 'deepseek', status: 'matched' }],
+    });
+  });
+
+  it('keeps partial parallel results and limits a named source to its own request', async () => {
+    const settings = clean();
+    settings.parallelWeb = true;
+    const request = vi.fn<SearchRequest>(async url => {
+      if (url.hostname === tavily) throw new Error('HTTP 429');
+      return { results: [{ title: 'DeepSeek only', url: 'https://example.org/deepseek' }] };
+    });
+    const search = new EgoSearch({ settings: () => settings, request, secret: keyByName });
+    const signal = AbortSignal.timeout(1000);
+    expect(await search.search({ query }, signal)).toMatchObject({
+      status: 'available', source: 'DeepSeek', attempts: [{ status: 'error', reason: 'HTTP 429' }, { status: 'matched' }],
+    });
+    request.mockClear();
+    expect(await search.search({ query, source: 'deepseek' }, signal)).toMatchObject({
+      source: 'DeepSeek', attempts: [{ id: 'deepseek', status: 'matched' }],
+    });
+    expect(request.mock.calls.map(([url]) => url.hostname)).toEqual([deepseek]);
+  });
+
+  it('adds linked Tieba examples to a strong wiki explanation only when usage is requested', async () => {
+    const settings = clean();
+    settings.parallelWeb = true;
+    const request = vi.fn<SearchRequest>(async url => {
+      if (url.hostname === moegirl) return url.searchParams.has('list') ? wikiResult : wikiPage;
+      expect(url.searchParams.get('word')).toBe(query);
+      return { no: 0, data: { post_list: [
+        { tid: '27', title: '群里聊番剧', content: '赢了别停，<em>不要停下来啊</em>！' },
+        { tid: '28', title: '无关讨论', content: '另一部动画。' },
+      ] } };
+    });
+    const search = new EgoSearch({ settings: () => settings, request, secret: keyByName });
+    const signal = AbortSignal.timeout(1000);
+    expect(await search.search({ query, mode: 'meme', memeFocus: 'usage', context: '动漫' }, signal)).toMatchObject({
+      status: 'available', meme: { url: pageUrl, originEvidence: '该台词出自某部动画。' },
+      usageExamples: [{ url: 'https://tieba.baidu.com/p/27', source: '百度贴吧', snippet: '赢了别停， 不要停下来啊 ！' }],
+      attempts: [{ id: 'moegirl', status: 'matched' }, { id: 'tieba', status: 'matched' }],
+    });
+    expect(request.mock.calls.map(([url]) => url.hostname)).toEqual([moegirl, 'tieba.baidu.com', moegirl]);
+    request.mockClear();
+    expect(await search.search({ query, mode: 'meme', source: 'tieba' }, signal)).toMatchObject({
+      status: 'unverified', usageExamples: [{ url: 'https://tieba.baidu.com/p/27' }],
+    });
+    expect(request.mock.calls.map(([url]) => url.hostname)).toEqual(['tieba.baidu.com']);
+    settings.memeSources.tieba = false;
+    expect(await search.search({ query, mode: 'meme', source: 'tieba' }, signal)).toMatchObject({
+      status: 'unavailable', attempts: [{ id: 'tieba', status: 'skipped' }],
+    });
+    expect(request).toHaveBeenCalledOnce();
+  });
+
+  it('accepts a standalone initialism, sends only that word, and keeps community sources out of web mode', async () => {
+    const request = vi.fn<SearchRequest>(async () => [
+      { name: 'unrelated', trans: ['其他'] },
+      { name: 'yyds', trans: null, inputting: ['永远滴神', '永远单身', '永远滴神'] },
+    ]);
+    const search = new EgoSearch({ settings: clean, request });
+    const signal = AbortSignal.timeout(1000);
+    expect(await search.search({ query: 'ＹＹＤＳ', mode: 'meme', memeFocus: 'abbreviation', context: '电竞' }, signal)).toMatchObject({
+      status: 'unverified',
+      abbreviation: { text: 'yyds', candidates: ['永远滴神', '永远单身'], tentative: true, url: 'https://lab.magiconch.com/nbnhhsh/' },
+      attempts: [{ id: 'nbnhhsh', status: 'matched' }],
+    });
+    expect(request.mock.calls[0][0].href).toBe('https://lab.magiconch.com/api/nbnhhsh/guess');
+    expect(request.mock.calls[0][1].body).toEqual({ text: 'yyds' });
+    await expect(search.search({ query: 'yyds 123', mode: 'meme', memeFocus: 'abbreviation' }, signal)).rejects.toThrow('one Latin-letter abbreviation');
+    for (const source of ['tieba', 'nbnhhsh']) {
+      await expect(search.search({ query, source }, signal)).rejects.toThrow('requires meme mode');
+    }
+    await expect(search.search({ query, memeFocus: 'usage' }, signal)).rejects.toThrow('requires meme mode');
+    expect(request).toHaveBeenCalledOnce();
+  });
+
+  it('falls back to community usage when other sources have no explanation', async () => {
+    const request = vi.fn<SearchRequest>(async url => url.hostname === moegirl ? { query: { search: [] } } : {
+      no: 0, data: { post_list: [{ tid: '27', title: query, content: '帖子里用了这句' }] },
+    });
+    const search = new EgoSearch({ settings: clean, request });
+    const outcome = await search.search({ query, mode: 'meme' }, AbortSignal.timeout(1000));
+    expect(outcome).toMatchObject({
+      status: 'unverified', usageExamples: [{ title: query, url: 'https://tieba.baidu.com/p/27' }],
+      attempts: [{ id: 'moegirl', status: 'empty' }, { status: 'skipped' }, { status: 'skipped' }, { id: 'tieba', status: 'matched' }],
+    });
+    expect(outcome).not.toHaveProperty('meme');
+    expect(request.mock.calls.map(([url]) => url.hostname)).toEqual([moegirl, 'tieba.baidu.com']);
+  });
+
   it('uses a specifically named custom Wiki and keeps uncertain evidence separate from misses', async () => {
     const settings = clean();
     settings.sources.splice(1, 0, { id: 'custom', kind: 'mediawiki', name: '自选 Wiki', endpoint: 'https://wiki.example.org/w/api.php', enabled: true });
@@ -170,6 +285,14 @@ describe('custom search settings', () => {
     settings.sources.reverse();
     settings.preferredDomains = ['EXAMPLE.ORG.', 'example.org'];
     expect(validateSearchSettings(settings)).toEqual({ ...settings, preferredDomains: ['example.org'] });
+  });
+
+  it('upgrades saved settings without enabling parallel web search or reordering providers', () => {
+    const { sources } = clean();
+    sources.reverse();
+    const previous = { sources, preferredDomains: ['example.org'] };
+    expect(validateSearchSettings(previous)).toEqual({ ...previous, parallelWeb: false, memeSources: { tieba: true, nbnhhsh: true } });
+    expect(() => validateSearchSettings({ ...previous, parallelWeb: 'false' })).toThrow('on or off');
   });
 
   it.each([

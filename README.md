@@ -56,8 +56,9 @@ Ego 会在执行浏览器脚本之前拒绝管理员身份的 `ego-browser`，�
 
 从 0.1.15 起，Ego 的设置依序显示「浏览器控制」「通用搜索」「配置」「Ego · 环境提示词」。在「通用搜索」里勾选来源、拖动整行或用 ↑ ↓ 排序，保存后从下次调用生效。
 
-- `ego_search {"query":"不要停下来啊","mode":"meme"}` 按优先级查梗，默认先尝试萌娘百科，再尝试已填密钥的 Tavily、DeepSeek。可以加一句公开的 `context`，例如作品、角色或使用场景。回执含梗的用法和出处线索、来源链接，以及各搜索源的查询状态。出现歧义或只有零散用例时，会标为 `ambiguous` 或 `unverified`。
-- `ego_search {"query":"搜索关键词"}` 查普通网页，使用列表里的 Tavily、DeepSeek。传 `source` 可以按名称或 ID 指定单个来源，例如 `moegirl`。
+- `ego_search {"query":"不要停下来啊","mode":"meme"}` 按优先级查梗，默认先尝试萌娘百科，再尝试已填密钥的 Tavily、DeepSeek。可以加公开的 `context`，例如作品、角色或使用场景。缺少明确释义时查询贴吧补线索。问「这个梗怎么用」时加 `"memeFocus":"usage"`，即使百科命中也查贴吧。贴吧用例附原帖链接，单独列在 `usageExamples`。
+- `ego_search {"query":"yyds","mode":"meme","memeFocus":"abbreviation"}` 用 nbnhhsh 查一个拼音首字母缩写，回执列出候选释义，结合语境判断。百度贴吧和 nbnhhsh 无需密钥，可在搜索设置中各自关闭。
+- `ego_search {"query":"搜索关键词"}` 查普通网页，默认在 Tavily、DeepSeek 中按设置顺序取第一个有结果的来源。开启「并行搜索」后，同时查询已启用且有密钥的来源，合并结果，标明每条链接来自哪家。每家使用各自的额度。传 `source` 按名称或 ID 只查指定来源，例如 `moegirl`。贴吧（`tieba`）和 `nbnhhsh` 用于 `meme` 模式。
 - 可添加公开的 MediaWiki HTTPS `api.php` 地址，或在 Tavily 配置查梗优先域名。Wiki 限制匿名全文搜索时，尝试其公开 OpenSearch 和条目页。未启用、缺密钥、无匹配或临时失败的来源会按顺序跳过。密钥单独保存，只显示配置状态。搜索请求从宿主发出，无需开启网页或使用浏览器登录态。
 - Ego 停用时也可以先保存来源和密钥，启用后就能调用。暂时停用某服务时，取消勾选该来源并保存。需要清除密钥时，从部署的 `.env` 或注入密钥的宿主环境移除对应的 `CORTICO_EGO_TAVILY_API_KEY` 或 `CORTICO_EGO_DEEPSEEK_API_KEY`，然后重启宿主。
 

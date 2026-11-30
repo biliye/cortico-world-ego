@@ -11,7 +11,12 @@ export type SearchSource =
 export interface SearchSettings {
   sources: SearchSource[];
   preferredDomains: string[];
+  parallelWeb: boolean;
+  memeSources: Record<MemeSearchSource, boolean>;
 }
+
+export const MEME_SOURCE_LABELS = { tieba: '百度贴吧', nbnhhsh: 'nbnhhsh' } as const;
+export type MemeSearchSource = keyof typeof MEME_SOURCE_LABELS;
 
 export interface SearchPanelState {
   settings: SearchSettings;
@@ -26,6 +31,8 @@ export const DEFAULT_SEARCH_SETTINGS: SearchSettings = {
     { id: 'deepseek', kind: 'deepseek', enabled: true },
   ],
   preferredDomains: [],
+  parallelWeb: false,
+  memeSources: { tieba: true, nbnhhsh: true },
 };
 
 export function sourceLabel(source: SearchSource): string {
@@ -62,9 +69,12 @@ function wikiEndpoint(input: unknown): string {
 
 export function validateSearchSettings(input: unknown): SearchSettings {
   if (!input || typeof input !== 'object') throw new Error('Invalid search settings.');
-  const { sources, preferredDomains } = input as Partial<SearchSettings>;
+  const { sources, preferredDomains, parallelWeb = false, memeSources = DEFAULT_SEARCH_SETTINGS.memeSources } = input as Partial<SearchSettings>;
   if (!Array.isArray(sources) || sources.length > 10 || !Array.isArray(preferredDomains) || preferredDomains.length > 20) {
     throw new Error('Search settings allow up to 10 sources and 20 preferred domains.');
+  }
+  if (typeof parallelWeb !== 'boolean' || !memeSources || typeof memeSources.tieba !== 'boolean' || typeof memeSources.nbnhhsh !== 'boolean') {
+    throw new Error('Search switches must be on or off.');
   }
   const ids = new Set<string>();
   const endpoints = new Set<string>();
@@ -86,5 +96,8 @@ export function validateSearchSettings(input: unknown): SearchSettings {
     return { id: source.kind, kind: source.kind, enabled: source.enabled };
   });
   if (!ids.has('tavily') || !ids.has('deepseek')) throw new Error('Tavily and DeepSeek must remain in the list. Use the checkboxes to disable them.');
-  return { sources: cleanSources, preferredDomains: [...new Set(preferredDomains.map(domainName))] };
+  return {
+    sources: cleanSources, preferredDomains: [...new Set(preferredDomains.map(domainName))], parallelWeb,
+    memeSources: { tieba: memeSources.tieba, nbnhhsh: memeSources.nbnhhsh },
+  };
 }

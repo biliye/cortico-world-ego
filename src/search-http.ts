@@ -22,9 +22,11 @@ export function isAllowedSearchAddress(address: string): boolean {
   return family === 6 && globalIpv6.check(address, 'ipv6') && !nonPublic.check(address, 'ipv6');
 }
 
-export type SearchRequest = (url: URL, options: { key?: string; body?: object; signal: AbortSignal; response?: 'html' }) => Promise<unknown>;
+export type SearchRequest = (url: URL, options: {
+  key?: string; body?: object; signal: AbortSignal; response?: 'html'; referer?: string;
+}) => Promise<unknown>;
 
-export const requestSearch: SearchRequest = (url, { key, body, signal, response: format }) => new Promise((resolve, reject) => {
+export const requestSearch: SearchRequest = (url, { key, body, signal, response: format, referer }) => new Promise((resolve, reject) => {
   const payload = body && JSON.stringify(body);
   const options: RequestOptions & { autoSelectFamily: false } = {
     method: payload ? 'POST' : 'GET',
@@ -36,6 +38,7 @@ export const requestSearch: SearchRequest = (url, { key, body, signal, response:
       'user-agent': 'cortico-world-ego (https://github.com/biliye/cortico-world-ego)',
       ...(payload && { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) }),
       ...(key && { authorization: `Bearer ${key}` }),
+      ...(referer && { referer }),
     },
     // Resolve at connection time. The benchmark range is also used by local
     // DNS proxies, which still need to pass HTTPS certificate validation.

@@ -8,7 +8,7 @@ export const searchPanel: WebUiPanel = {
     const t = (cn: string, en: string) => zh ? cn : en;
     const card = ui.sheet({
       title: t('搜索来源', 'Search sources'),
-      desc: t('拖动或用箭头排序。查梗按列表顺序查询，普通网页搜索默认使用 Tavily 和 DeepSeek。', 'Drag or use the arrows to reorder. Meme lookups follow this list. Web search uses Tavily and DeepSeek by default.'),
+      desc: t('拖动或用箭头调整优先级。普通网页搜索自动使用 Tavily 和 DeepSeek。', 'Drag or use the arrows to set priority. Automatic web search uses Tavily and DeepSeek.'),
     });
     const list = ui.h('div');
     list.setAttribute('role', 'list');
@@ -167,6 +167,18 @@ export const searchPanel: WebUiPanel = {
       rows: 2, value: state.settings.preferredDomains.join('\n'),
       onInput: () => { dirty = true; },
     });
+    const parallelWeb = ui.checkbox(t('并行搜索', 'Parallel web search'), {
+      checked: state.settings.parallelWeb,
+      onChange: checked => { state.settings.parallelWeb = checked; dirty = true; },
+    });
+    const tieba = ui.checkbox(t('百度贴吧 · 查社区用例', 'Baidu Tieba · community examples'), {
+      checked: state.settings.memeSources.tieba,
+      onChange: checked => { state.settings.memeSources.tieba = checked; dirty = true; },
+    });
+    const nbnhhsh = ui.checkbox(t('nbnhhsh · 查拼音首字母缩写', 'nbnhhsh · pinyin abbreviations'), {
+      checked: state.settings.memeSources.nbnhhsh,
+      onChange: checked => { state.settings.memeSources.nbnhhsh = checked; dirty = true; },
+    });
     const save = ui.button(t('保存搜索设置', 'Save search settings'), { variant: 'primary', onClick: () => void run(async () => {
       const preferredDomains = domains.value.split(/[\s,，]+/).filter(Boolean);
       const settings = await ctx.invoke<SearchPanelState>('save', [{ ...state.settings, preferredDomains }]);
@@ -174,11 +186,28 @@ export const searchPanel: WebUiPanel = {
       state = settings;
       dirty = false;
       domains.value = state.settings.preferredDomains.join('\n');
+      parallelWeb.setChecked(state.settings.parallelWeb);
+      tieba.setChecked(state.settings.memeSources.tieba);
+      nbnhhsh.setChecked(state.settings.memeSources.nbnhhsh);
       message.textContent = t('已保存，下次搜索生效。', 'Saved. Changes apply to the next search.');
     }) });
-    lockWhileSaving.push(domains, save);
+    lockWhileSaving.push(parallelWeb.input, tieba.input, nbnhhsh.input, domains, save);
     const actions = ui.actions();
     actions.append(add, save);
+    const webOptions = ui.h('div');
+    const quota = ui.msgline(t(
+      '开启后同时查询已启用且有密钥的搜索源，分别使用各自的额度。',
+      'Queries all enabled providers with keys in parallel. Each provider uses its own quota.',
+    ));
+    quota.id = 'ego-parallel-web-quota';
+    parallelWeb.input.setAttribute('aria-describedby', quota.id);
+    webOptions.append(parallelWeb.el, quota);
+    card.body.insertBefore(webOptions, message);
+    const community = ui.h('fieldset');
+    const legend = ui.h('legend');
+    legend.textContent = t('查梗来源（无需密钥）', 'Meme sources (no key needed)');
+    community.append(legend, tieba.el, nbnhhsh.el);
+    card.body.insertBefore(community, message);
     card.body.insertBefore(ui.field(t('查梗时 Tavily 优先搜索的域名（每行一个）', 'Preferred Tavily domains for meme searches (one per line)'), domains), message);
     card.body.insertBefore(actions, message);
 

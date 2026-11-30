@@ -95,10 +95,15 @@ it('saves search settings and keys while inactive and searches without taking br
   const state = await page.invoke!('search', 'save-key', ['tavily', 'fixture-key']);
   expect(JSON.stringify(state)).not.toContain('fixture-key');
   expect(secrets.get(SEARCH_SECRETS.tavily)).toBe('fixture-key');
+  await page.invoke!('search', 'save-key', ['deepseek', 'fixture-deepseek']);
   const pending = structuredClone(cfg.search!);
   pending.preferredDomains = ['EXAMPLE.ORG'];
+  pending.parallelWeb = true;
+  pending.memeSources.tieba = false;
   await page.invoke!('search', 'save', [pending]);
-  expect(persistSearch).toHaveBeenCalledWith(expect.objectContaining({ preferredDomains: ['example.org'] }));
+  expect(persistSearch).toHaveBeenCalledWith(expect.objectContaining({
+    preferredDomains: ['example.org'], parallelWeb: true, memeSources: { tieba: false, nbnhhsh: true },
+  }));
   expect(browser.calls).toHaveLength(beforeSave);
 
   await world.start(host());
@@ -110,8 +115,10 @@ it('saves search settings and keys while inactive and searches without taking br
   expect(event).toMatchObject({ type: 'ego.result', origin: 'external', meta: { tool: 'ego_search' } });
   expect(outcome.text).toContain(String(event.meta?.resultId));
   expect(outcome.text).not.toContain('https://example.org/result');
-  expect(JSON.parse(event.text.slice(event.text.indexOf('\n') + 1))).toMatchObject({ status: 'available', source: 'Tavily' });
-  expect(request).toHaveBeenCalledOnce();
+  expect(JSON.parse(event.text.slice(event.text.indexOf('\n') + 1))).toMatchObject({
+    status: 'available', results: [{ url: 'https://example.org/result', sources: ['Tavily', 'DeepSeek'] }],
+  });
+  expect(request).toHaveBeenCalledTimes(2);
   expect(browser.calls).toHaveLength(before);
 });
 

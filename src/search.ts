@@ -9,6 +9,8 @@ const PER_SOURCE_MS = 6500;
 const TOTAL_MS = 20000;
 const TIEBA_ORIGIN = 'https://tieba.baidu.com';
 const NBNHHSH_SITE = 'https://lab.magiconch.com/nbnhhsh/';
+const COMMUNITY_IDS = Object.keys(MEME_SOURCE_LABELS) as MemeSearchSource[];
+const tiebaContextSegmenter = new Intl.Segmenter('zh', { granularity: 'word' });
 type Mode = 'web' | 'meme';
 type WikiSource = Extract<SearchSource, { kind: 'mediawiki' }>;
 type Row = Record<string, unknown>;
@@ -301,7 +303,7 @@ export class EgoSearch {
     });
   }
 
-  private async tieba(query: string, signal: AbortSignal) {
+  private async tieba(query: string, context: string, signal: AbortSignal) {
     const request = this.options.request ?? requestSearch;
     const url = new URL('/mo/q/search/thread', TIEBA_ORIGIN);
     url.search = new URLSearchParams({ word: query, pn: '1' }).toString();
@@ -309,7 +311,10 @@ export class EgoSearch {
     const posts = row(data.data).post_list;
     if (data.no !== 0 || !Array.isArray(posts)) throw new Error('Tieba search response was unsuccessful.');
     const phrase = normalized(query);
-    const examples = new Map<string, SearchResult>();
+    const contextPhrase = normalized(context);
+    const contextWords = [...new Set(Array.from(tiebaContextSegmenter.segment(context))
+      .filter(part => part.isWordLike).map(part => normalized(part.segment)).filter(word => word.length >= 2))];
+    const examples = new Map<string, { hit: SearchResult; score: number }>();
     for (const value of posts) {
       const post = row(value);
       const id = String(post.tid ?? '');
@@ -319,10 +324,13 @@ export class EgoSearch {
       const excerpt = hit.snippet.slice(0, 380);
       const snippet = normalized(excerpt).includes(phrase) ? excerpt : '';
       if (!snippet && !normalized(hit.title).includes(phrase)) continue;
-      examples.set(id, { ...hit, snippet });
-      if (examples.size === 3) break;
+      const text = normalized(hit.title + ' ' + excerpt);
+      const wordMatches = contextWords.filter(word => text.includes(word)).length;
+      const exactMatch = contextPhrase && text.includes(contextPhrase) ? contextWords.length + 1 : 0;
+      examples.set(id, { hit: { ...hit, snippet }, score: exactMatch + wordMatches });
     }
-    return [...examples.values()].map(hit => ({ ...hit, source: MEME_SOURCE_LABELS.tieba }));
+    return [...examples.values()].sort((a, b) => b.score - a.score).slice(0, 3)
+      .map(({ hit }) => ({ ...hit, source: MEME_SOURCE_LABELS.tieba }));
   }
 
   private async abbreviation(word: string, signal: AbortSignal) {
@@ -414,34 +422,38 @@ export class EgoSearch {
     if (mode === 'meme' && !normalized(query)) throw new Error('Use words, numbers or emoji to identify the meme.');
     signal.throwIfAborted();
     const { sources, preferredDomains, parallelWeb, memeSources } = this.settings();
-    const selected = sources.find(source => source.id === args.source) ?? sources.find(source => sourceLabel(source) === args.source);
-    const communityIds = Object.keys(MEME_SOURCE_LABELS) as MemeSearchSource[];
-    const community = selected ? undefined : communityIds.find(id => args.source === id || args.source === MEME_SOURCE_LABELS[id]);
+    // The qualified IDs take precedence in meme mode. Legacy IDs and display names can still select their Wikis.
+    const qualified = COMMUNITY_IDS.find(id => args.source === 'meme:' + id);
+    const selected = mode === 'meme' && qualified ? undefined
+      : sources.find(source => source.id === args.source) ?? sources.find(source => sourceLabel(source) === args.source);
+    const community = selected ? undefined
+      : qualified ?? COMMUNITY_IDS.find(id => args.source === id || args.source === MEME_SOURCE_LABELS[id]);
     if (community && mode !== 'meme') throw new Error('This source requires meme mode.');
     if (args.source !== undefined && !selected && !community) {
-      const ids = sources.map(source => source.id).concat(mode === 'meme' ? communityIds : []);
+      const ids = sources.map(source => source.id).concat(mode === 'meme' ? COMMUNITY_IDS.map(id => 'meme:' + id) : []);
       throw new Error(`Unknown search source. Configured IDs: ${ids.join(', ')}.`);
     }
     const total = AbortSignal.timeout(TOTAL_MS);
+    const source = (id: MemeSearchSource) => ({ id: 'meme:' + id, source: MEME_SOURCE_LABELS[id] });
+    if (focus === 'abbreviation' || community === 'nbnhhsh') {
+      if (args.source !== undefined && community !== 'nbnhhsh') {
+        throw new Error('Abbreviation focus requires source meme:nbnhhsh or no source override.');
+      }
+      const word = query.normalize('NFKC').toLowerCase();
+      if (!/^[a-z]{2,12}$/.test(word)) throw new Error('Enter one Latin-letter abbreviation of 2 to 12 characters.');
+      const { attempt, results: [abbreviation] } = await searchSource(source('nbnhhsh'), memeSources.nbnhhsh ? undefined : 'disabled',
+        signal, total, requestSignal => this.abbreviation(word, requestSignal));
+      const status = abbreviation ? 'unverified' : attempt.status === 'empty' ? 'no_match' : 'unavailable';
+      return { status, query, mode, ...(abbreviation && { abbreviation }), attempts: [attempt] };
+    }
     const phrase = () => this.searchPhrase({
       query, mode, context, sources: selected ? [selected] : sources.filter(source => mode === 'meme' || isWebSearchProvider(source.kind)),
       preferredDomains, parallelWeb: mode === 'web' && parallelWeb && !selected, signal, total,
     });
     if (mode === 'web' || selected) return phrase();
 
-    const source = (id: MemeSearchSource) => ({ id, source: MEME_SOURCE_LABELS[id] });
     const tieba = () => searchSource(source('tieba'), memeSources.tieba ? undefined : 'disabled',
-      signal, total, requestSignal => this.tieba(query, requestSignal));
-    const prepend: Attempt[] = [];
-    if (community === 'nbnhhsh' || (!community && focus === 'abbreviation')) {
-      const word = query.normalize('NFKC').toLowerCase();
-      if (!/^[a-z]{2,12}$/.test(word)) throw new Error('Enter one Latin-letter abbreviation of 2 to 12 characters.');
-      const { attempt, results: [abbreviation] } = await searchSource(source('nbnhhsh'), memeSources.nbnhhsh ? undefined : 'disabled',
-        signal, total, requestSignal => this.abbreviation(word, requestSignal));
-      if (abbreviation) return { status: 'unverified', query, mode, abbreviation, attempts: [attempt] };
-      if (community) return { status: attempt.status === 'empty' ? 'no_match' : 'unavailable', query, mode, attempts: [attempt] };
-      prepend.push(attempt);
-    }
+      signal, total, requestSignal => this.tieba(query, context, requestSignal));
     if (community === 'tieba') {
       const { attempt, results: usageExamples } = await tieba();
       const status = usageExamples.length ? 'unverified' : attempt.status === 'empty' ? 'no_match' : 'unavailable';
@@ -449,8 +461,8 @@ export class EgoSearch {
     }
     const [receipt, requestedUsage] = await Promise.all([phrase(), focus === 'usage' ? tieba() : undefined]);
     const strong = receipt.status === 'available' || receipt.status === 'ambiguous';
-    const usage = requestedUsage ?? (!strong && memeSources.tieba && focus !== 'abbreviation' ? await tieba() : undefined);
-    if (!usage) return { ...receipt, attempts: [...prepend, ...receipt.attempts] };
+    const usage = requestedUsage ?? (!strong && memeSources.tieba ? await tieba() : undefined);
+    if (!usage) return receipt;
     const usageExamples = usage.results;
     let status = receipt.status;
     if (!strong && usageExamples.length) status = 'unverified';

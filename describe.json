@@ -602,11 +602,11 @@
               "usage",
               "abbreviation"
             ],
-            "description": "Meme mode only. Use usage for examples from discussions, or abbreviation when query is one pinyin initialism (Latin letters only)."
+            "description": "Meme mode only. Use usage for examples from discussions. Use abbreviation to send one pinyin initialism (Latin letters only) to nbnhhsh alone."
           },
           "source": {
             "type": "string",
-            "description": "Optional source name or ID. Searches only that source. Built-in IDs include moegirl, tavily, deepseek, and in meme mode tieba and nbnhhsh."
+            "description": "Optional source name or ID. Searches only that source. Use meme:tieba or meme:nbnhhsh for the built-in meme sources, and moegirl, tavily or deepseek for the other default sources."
           }
         }
       },

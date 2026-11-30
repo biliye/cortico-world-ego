@@ -148,7 +148,7 @@ describe('public search', () => {
     expect(await search.search({ query, mode: 'meme', memeFocus: 'usage', context: '动漫' }, signal)).toMatchObject({
       status: 'available', meme: { url: pageUrl, originEvidence: '该台词出自某部动画。' },
       usageExamples: [{ url: 'https://tieba.baidu.com/p/27', source: '百度贴吧', snippet: '赢了别停， 不要停下来啊 ！' }],
-      attempts: [{ id: 'moegirl', status: 'matched' }, { id: 'tieba', status: 'matched' }],
+      attempts: [{ id: 'moegirl', status: 'matched' }, { id: 'meme:tieba', status: 'matched' }],
     });
     expect(request.mock.calls.map(([url]) => url.hostname)).toEqual([moegirl, 'tieba.baidu.com', moegirl]);
     request.mockClear();
@@ -158,9 +158,32 @@ describe('public search', () => {
     expect(request.mock.calls.map(([url]) => url.hostname)).toEqual(['tieba.baidu.com']);
     settings.memeSources.tieba = false;
     expect(await search.search({ query, mode: 'meme', source: 'tieba' }, signal)).toMatchObject({
-      status: 'unavailable', attempts: [{ id: 'tieba', status: 'skipped' }],
+      status: 'unavailable', attempts: [{ id: 'meme:tieba', status: 'skipped' }],
     });
     expect(request).toHaveBeenCalledOnce();
+  });
+
+  it('ranks both senses of a Tieba phrase against context before limiting the results', async () => {
+    const request = vi.fn<SearchRequest>(async () => ({ no: 0, data: { post_list: [
+      { tid: '1', title: '鼠鼠食谱', content: '给宠物鼠鼠加点餐。' },
+      { tid: '2', title: '鼠鼠日常', content: '家里鼠鼠喜欢钻洞。' },
+      { tid: '3', title: '鼠鼠体重', content: '今天给鼠鼠称重。' },
+      { tid: '4', title: '给打工人听的', content: '鼠鼠在职场里可会自嘲了。' },
+      { tid: '5', title: '职场自嘲', content: '这难道就是鼠鼠的打工命。' },
+    ] } }));
+    const search = new EgoSearch({ settings: clean, request });
+    const query = '鼠鼠';
+    const args = { query, mode: 'meme', source: 'meme:tieba' };
+    const signal = AbortSignal.timeout(1000);
+    expect(await search.search(args, signal)).toMatchObject({
+      usageExamples: [{ title: '鼠鼠食谱' }, { title: '鼠鼠日常' }, { title: '鼠鼠体重' }],
+    });
+    expect(await search.search({ ...args, context: '职场自嘲' }, signal)).toMatchObject({
+      usageExamples: [{ title: '职场自嘲' }, { title: '给打工人听的' }, { title: '鼠鼠食谱' }],
+    });
+    for (const [url] of request.mock.calls) {
+      expect([...url.searchParams]).toEqual([['word', query], ['pn', '1']]);
+    }
   });
 
   it('accepts a standalone initialism, sends only that word, and keeps community sources out of web mode', async () => {
@@ -173,16 +196,68 @@ describe('public search', () => {
     expect(await search.search({ query: 'ＹＹＤＳ', mode: 'meme', memeFocus: 'abbreviation', context: '电竞' }, signal)).toMatchObject({
       status: 'unverified',
       abbreviation: { text: 'yyds', candidates: ['永远滴神', '永远单身'], tentative: true, url: 'https://lab.magiconch.com/nbnhhsh/' },
-      attempts: [{ id: 'nbnhhsh', status: 'matched' }],
+      attempts: [{ id: 'meme:nbnhhsh', status: 'matched' }],
     });
     expect(request.mock.calls[0][0].href).toBe('https://lab.magiconch.com/api/nbnhhsh/guess');
     expect(request.mock.calls[0][1].body).toEqual({ text: 'yyds' });
     await expect(search.search({ query: 'yyds 123', mode: 'meme', memeFocus: 'abbreviation' }, signal)).rejects.toThrow('one Latin-letter abbreviation');
-    for (const source of ['tieba', 'nbnhhsh']) {
+    for (const source of ['tieba', 'nbnhhsh', 'meme:tieba', 'meme:nbnhhsh']) {
       await expect(search.search({ query, source }, signal)).rejects.toThrow('requires meme mode');
     }
     await expect(search.search({ query, memeFocus: 'usage' }, signal)).rejects.toThrow('requires meme mode');
     expect(request).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { state: 'empty', result: 'no_match', attempt: 'empty', count: 1 },
+    { state: 'failure', result: 'unavailable', attempt: 'error', count: 1 },
+    { state: 'disabled', result: 'unavailable', attempt: 'skipped', count: 0 },
+  ])('keeps abbreviation queries on nbnhhsh when the source is $state', async ({ state, result, attempt, count }) => {
+    const settings = clean();
+    settings.memeSources.nbnhhsh = state !== 'disabled';
+    const request = vi.fn<SearchRequest>(async url => {
+      expect(url.hostname).toBe('lab.magiconch.com');
+      if (state === 'failure') throw new Error('HTTP 503');
+      return [];
+    });
+    const search = new EgoSearch({ settings: () => settings, request, secret: keyByName });
+    const args = { query: 'ＹＹＤＳ', mode: 'meme', memeFocus: 'abbreviation', context: '电竞' };
+    const signal = AbortSignal.timeout(1000);
+    expect(await search.search(args, signal)).toMatchObject({
+      status: result, attempts: [{ id: 'meme:nbnhhsh', status: attempt }],
+    });
+    expect(request.mock.calls.map(([url, { body }]) => [url.hostname, body]))
+      .toEqual(Array.from({ length: count }, () => ['lab.magiconch.com', { text: 'yyds' }]));
+    await expect(search.search({ ...args, source: 'tavily' }, signal)).rejects.toThrow('Abbreviation focus requires source meme:nbnhhsh');
+    expect(request).toHaveBeenCalledTimes(count);
+  });
+
+  it('selects qualified meme sources even when legacy Wiki IDs or names collide', async () => {
+    const { sources, preferredDomains } = clean();
+    sources.push(
+      { id: 'nbnhhsh', kind: 'mediawiki', name: 'meme:nbnhhsh', endpoint: 'https://first.example.org/api.php', enabled: true },
+      { id: 'old-tieba', kind: 'mediawiki', name: 'tieba', endpoint: 'https://second.example.org/api.php', enabled: true },
+    );
+    const request = vi.fn<SearchRequest>(async url => {
+      if (url.hostname === 'lab.magiconch.com') return [];
+      if (url.hostname === 'tieba.baidu.com') return { no: 0, data: { post_list: [] } };
+      return { query: { search: [] } };
+    });
+    const search = new EgoSearch({ settings: () => validateSearchSettings({ sources, preferredDomains }), request });
+    const signal = AbortSignal.timeout(1000);
+    for (const [mode, source, id, hostname] of [
+      ['meme', 'meme:nbnhhsh', 'meme:nbnhhsh', 'lab.magiconch.com'],
+      ['meme', 'meme:tieba', 'meme:tieba', 'tieba.baidu.com'],
+      ['meme', 'nbnhhsh', 'nbnhhsh', 'first.example.org'],
+      ['meme', 'tieba', 'old-tieba', 'second.example.org'],
+      ['web', 'meme:nbnhhsh', 'nbnhhsh', 'first.example.org'],
+    ]) {
+      request.mockClear();
+      expect(await search.search({ query: 'yyds', mode, source }, signal)).toMatchObject({
+        status: 'no_match', attempts: [{ id, status: 'empty' }],
+      });
+      expect(request.mock.calls.map(([url]) => url.hostname)).toEqual([hostname]);
+    }
   });
 
   it('falls back to community usage when other sources have no explanation', async () => {
@@ -193,7 +268,7 @@ describe('public search', () => {
     const outcome = await search.search({ query, mode: 'meme' }, AbortSignal.timeout(1000));
     expect(outcome).toMatchObject({
       status: 'unverified', usageExamples: [{ title: query, url: 'https://tieba.baidu.com/p/27' }],
-      attempts: [{ id: 'moegirl', status: 'empty' }, { status: 'skipped' }, { status: 'skipped' }, { id: 'tieba', status: 'matched' }],
+      attempts: [{ id: 'moegirl', status: 'empty' }, { status: 'skipped' }, { status: 'skipped' }, { id: 'meme:tieba', status: 'matched' }],
     });
     expect(outcome).not.toHaveProperty('meme');
     expect(request.mock.calls.map(([url]) => url.hostname)).toEqual([moegirl, 'tieba.baidu.com']);

@@ -51,8 +51,8 @@ export const EGO_TOOL_DECLS: readonly ToolSpec[] = [
       query: { ...text('Search terms or the exact phrase to look up.'), minLength: 1, maxLength: 128 },
       mode: { type: 'string', enum: ['web', 'meme'], description: 'Default: web.' },
       context: { ...text('Optional public context to distinguish meanings, such as a work or fandom. Used in meme mode.'), maxLength: 120 },
-      memeFocus: { type: 'string', enum: ['usage', 'abbreviation'], description: 'Meme mode only. Use usage for examples from discussions, or abbreviation when query is one pinyin initialism (Latin letters only).' },
-      source: text('Optional source name or ID. Searches only that source. Built-in IDs include moegirl, tavily, deepseek, and in meme mode tieba and nbnhhsh.'),
+      memeFocus: { type: 'string', enum: ['usage', 'abbreviation'], description: 'Meme mode only. Use usage for examples from discussions. Use abbreviation to send one pinyin initialism (Latin letters only) to nbnhhsh alone.' },
+      source: text('Optional source name or ID. Searches only that source. Use meme:tieba or meme:nbnhhsh for the built-in meme sources, and moegirl, tavily or deepseek for the other default sources.'),
     } },
   },
 ];

@@ -2,28 +2,29 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { build } from 'esbuild';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, mkdir, open, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { HELPER_PROTOCOL, HelperBridge, readEndpoint } from '../src/helper-bridge.ts';
 import { startHelper } from '../src/helper.ts';
 
 const windows = it.runIf(process.platform === 'win32');
-let root: string, helperDir: string, bundle: string, encoded: string;
+let root: string, helperDir: string, bundle: string, cliFile: string;
 const exec = promisify(execFile);
 beforeEach(async () => {
   if (process.platform !== 'win32') return;
   root = await mkdtemp(join(process.cwd(), '.test-data-launcher-'));
   const fixture = join(root, "中文 包 & ' %");
-  helperDir = join(fixture, "助手 data & ' %");
+  helperDir = join(fixture, "助手 data & ' % !");
   bundle = join(fixture, 'dist', 'ego-helper.mjs');
+  cliFile = join(fixture, "浏览器 & ' % !.exe");
   const module = join(fixture, 'src', 'launcher.mjs');
   await mkdir(join(fixture, 'dist'), { recursive: true });
   await build({ entryPoints: [resolve('src/helper-launcher.ts')], outfile: module, bundle: true, format: 'esm', platform: 'node', target: 'node22' });
+  await build({ entryPoints: [resolve('src/helper-launch-runtime.ts')], outfile: join(fixture, 'dist', 'ego-helper-launcher.mjs'), bundle: true, format: 'esm', platform: 'node', target: 'node22' });
   // Use native Node import so the fixture retains import.meta.url relative to its own bundle.
-  const code = `const {prepareHelperLauncher}=await import(${JSON.stringify(pathToFileURL(module).href)});await prepareHelperLauncher(${JSON.stringify(helperDir)},'ego-browser');`;
+  const code = `const {prepareHelperLauncher}=await import(${JSON.stringify(pathToFileURL(module).href)});await prepareHelperLauncher(${JSON.stringify(helperDir)},${JSON.stringify(cliFile)});`;
   await exec(process.execPath, ['--input-type=module', '-e', code], { windowsHide: true });
-  encoded = (await readFile(join(helperDir, 'start-ego-helper.cmd'), 'ascii')).match(/-EncodedCommand ([A-Za-z0-9+/=]+)/)![1];
 });
 afterEach(async () => {
   if (process.platform !== 'win32' || !root) return;
@@ -43,50 +44,47 @@ afterEach(async () => {
   if (!root.startsWith(join(process.cwd(), '.test-data-launcher-'))) throw new Error('Unsafe cleanup');
   await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
-async function launch(prefix = '') {
-  const payload = prefix + Buffer.from(encoded, 'base64').toString('utf16le');
-  const stdoutFile = join(root, 'launcher.stdout.log'), stderrFile = join(root, 'launcher.stderr.log');
-  const stdout = await open(stdoutFile, 'w'), stderr = await open(stderrFile, 'w');
-  let code: number | null;
-  try {
-    // File handles model a console launch; a surviving helper must not hold an execFile pipe open.
-    code = await new Promise<number | null>((done, fail) => {
-      const child = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-EncodedCommand', Buffer.from(payload, 'utf16le').toString('base64')], { windowsHide: true, stdio: ['ignore', stdout.fd, stderr.fd] });
-      const timer = setTimeout(() => { child.kill(); fail(new Error('Launcher did not exit within 18 seconds')); }, 18000);
-      child.once('error', error => { clearTimeout(timer); fail(error); });
-      child.once('exit', value => { clearTimeout(timer); done(value); });
+function launch(env: NodeJS.ProcessEnv = {}) {
+  return new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
+    const child = execFile(process.env.ComSpec ?? 'cmd.exe', ['/d', '/v:on', '/c', 'start-ego-helper.cmd'], {
+      cwd: helperDir, env: { ...process.env, ...env }, windowsHide: true, timeout: 18000,
+    }, (error, stdout, stderr) => {
+      if (error && typeof error.code !== 'number') reject(error);
+      else resolve({ code: Number(error?.code ?? 0), stdout, stderr });
     });
-  } finally { await stdout.close(); await stderr.close(); }
-  return { code, stdout: await readFile(stdoutFile, 'utf8'), stderr: await readFile(stderrFile, 'utf8') };
+    child.stdin?.end(); // Let the batch file's error pause read EOF.
+  });
 }
 windows('reports a missing helper bundle and preserves a startup diagnostic', async () => {
   const result = await launch();
   expect(result.code).toBe(1);
-  expect(result.stdout).toContain('ego-helper.mjs');
+  expect(result.stderr).toContain('ego-helper.mjs');
   expect(await readFile(join(helperDir, 'launcher.log'), 'utf8')).toContain('ego-helper.mjs');
   await expect(readEndpoint(helperDir)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 windows('explains that Node must be installed when it is absent from the ordinary-user PATH', async () => {
   await writeFile(bundle, 'throw new Error("must not start");');
-  const result = await launch("$env:Path = ''\n");
+  const result = await launch({ PATH: '' });
   expect(result.code).toBe(1);
-  expect(result.stdout).toContain('未找到 Node.js');
+  expect(result.stdout).toContain('node.exe was not found on PATH');
+  expect(await readFile(join(helperDir, 'launcher.log'), 'utf8')).toContain('node.exe was not found on PATH');
   expect(result.stdout).toContain('22');
 });
 windows('rejects an older Node before starting a hidden child', async () => {
   await writeFile(bundle, 'throw new Error("must not start");');
-  const oldNode = join(root, 'old-node.ps1');
-  await writeFile(oldNode, "Write-Output 'v20.19.0'\nexit 0\n");
-  const result = await launch(`function Get-Command { [pscustomobject]@{Source='${oldNode.replace(/'/g, "''")}'} }\n`);
+  const oldNode = join(root, 'old-node.cjs');
+  await writeFile(oldNode, "Object.defineProperty(process.versions, 'node', { value: '20.19.0' });\n");
+  const result = await launch({ NODE_OPTIONS: '--require "' + oldNode.replaceAll('\\', '/') + '"' });
   expect(result.code).toBe(1);
-  expect(result.stdout).toContain('v20.19.0');
-  expect(result.stdout).toContain('22');
+  expect(result.stderr).toContain('v20.19.0');
+  expect(result.stderr).toContain('22');
+  await expect(readEndpoint(helperDir)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 windows('shows a hidden child startup error instead of reporting success', async () => {
   await writeFile(bundle, "console.error('TEST_HELPER_STARTUP_CRASH');process.exitCode=7;");
   const result = await launch();
   expect(result.code).toBe(1);
-  expect(result.stdout).toContain('TEST_HELPER_STARTUP_CRASH');
+  expect(result.stderr).toContain('TEST_HELPER_STARTUP_CRASH');
   expect(await readFile(join(helperDir, 'helper.stderr.log'), 'utf8')).toContain('TEST_HELPER_STARTUP_CRASH');
   await expect(readEndpoint(helperDir)).rejects.toMatchObject({ code: 'ENOENT' });
 });
@@ -94,6 +92,7 @@ windows('starts the bundled ordinary-permission helper without touching a browse
   await build({ entryPoints: [resolve('src/helper.ts')], outfile: bundle, bundle: true, format: 'esm', platform: 'node', target: 'node22' });
   const result = await launch();
   expect(result.code).toBe(0);
+  await expect(readFile(join(helperDir, 'start-ego-helper.ps1'))).rejects.toMatchObject({ code: 'ENOENT' });
   expect(await new HelperBridge(helperDir, () => 1000).probe()).toBe(true);
   const endpoint = await readEndpoint(helperDir);
   expect(result.stdout + result.stderr).not.toContain(endpoint.token);
@@ -114,7 +113,7 @@ async function writeHelperFixture(file: string, protocol: number) {
       }
     });
     server.listen(0,'127.0.0.1',async()=>{
-      console.error('preserve-existing-log');
+      console.error('preserve-existing-log', process.argv[process.argv.indexOf('--cli')+1]);
       // A partially written endpoint must not be mistaken for readiness.
       await writeFile(join(dir,'endpoint.json'),'{');
       setTimeout(async()=>{await writeFile(join(dir,'endpoint.json'),JSON.stringify({protocol:${protocol},port:server.address().port,token,pid:process.pid}));},300);
@@ -130,6 +129,7 @@ windows('requires authenticated readiness and does not launch or overwrite logs 
   expect(first.stdout + first.stderr).not.toContain(endpoint.token);
   const originalLog = await readFile(join(helperDir, 'helper.stderr.log'), 'utf8');
   expect(originalLog).toContain('preserve-existing-log');
+  expect(originalLog).toContain(cliFile);
   const second = await launch();
   expect(second.code).toBe(0);
   expect(second.stdout).toContain('已经在运行');
@@ -150,7 +150,7 @@ windows('refuses to reuse a running protocol 3 helper and starts the new helper 
     await expect(startHelper({ dir: helperDir, checkElevated: async () => false })).rejects.toThrow('EGO_HELPER_VERSION');
     const blocked = await launch();
     expect(blocked.code).toBe(1);
-    expect(blocked.stdout).toContain('旧版 Ego 助手');
+    expect(blocked.stderr).toContain('旧版 Ego 助手');
     expect((await readEndpoint(helperDir)).pid).toBe(legacy.pid);
     await expect(readFile(join(helperDir, 'helper.stderr.log'))).rejects.toMatchObject({ code: 'ENOENT' });
 

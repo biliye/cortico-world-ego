@@ -40,12 +40,13 @@ export async function prepareHelperLauncher(dir: string, cliFile: string): Promi
   await launchHelper(__dirname, ${JSON.stringify(cliFile || 'ego-browser')});
 }
 main().catch(error => {
-  const log = require('node:path').join(__dirname, 'launcher.log');
+  process.exitCode = 1;
   const message = 'Ego 助手启动失败：' + error.message;
   console.error(message);
-  try { require('node:fs').appendFileSync(log, new Date().toISOString() + ' ' + message + '\\n'); } catch {}
+  // This diagnostic also runs on versions that predate the node: prefix in require().
+  const log = require('path').join(__dirname, 'launcher.log');
+  try { require('fs').appendFileSync(log, new Date().toISOString() + ' ' + message + '\\n'); } catch {}
   console.error('启动诊断：' + log);
-  process.exitCode = 1;
 });
 `;
   const launcherFile = join(helperDir, 'start-ego-helper.cmd');

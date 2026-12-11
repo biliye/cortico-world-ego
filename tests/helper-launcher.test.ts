@@ -92,11 +92,20 @@ windows('explains that Node must be installed when it is absent from the ordinar
 windows('rejects an older Node before starting a hidden child', async () => {
   await writeFile(bundle, 'throw new Error("must not start");');
   const oldNode = join(root, 'old-node.cjs');
-  await writeFile(oldNode, "Object.defineProperty(process.versions, 'node', { value: '20.19.0' });\n");
-  const result = await launch({ NODE_OPTIONS: '--require "' + oldNode.replaceAll('\\', '/') + '"' });
+  await writeFile(oldNode, `
+    Object.defineProperty(process.versions, 'node', { value: '14.17.6' });
+    const Module = require('module');
+    const originalRequire = Module.prototype.require;
+    Module.prototype.require = function (id) {
+      if (id.startsWith('node:')) throw new Error('Cannot find module ' + id);
+      return originalRequire.call(this, id);
+    };
+  `);
+  const result = await launch({ NODE_OPTIONS: '--unhandled-rejections=warn --require "' + oldNode.replaceAll('\\', '/') + '"' });
   expect(result.code).toBe(1);
-  expect(result.stderr).toContain('v20.19.0');
+  expect(result.stderr).toContain('v14.17.6');
   expect(result.stderr).toContain('22');
+  expect(await readFile(join(helperDir, 'launcher.log'), 'utf8')).toContain('v14.17.6');
   await expect(readEndpoint(helperDir)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 windows('shows a hidden child startup error instead of reporting success', async () => {

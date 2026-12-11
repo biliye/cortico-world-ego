@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
+const missingBootstrap = 'start-ego-helper.cjs is missing. Regenerate the launch scripts from the Ego control panel.';
 const batch = [
   '@echo off',
   'setlocal DisableDelayedExpansion',
@@ -11,8 +12,15 @@ const batch = [
   '>>"%~dp0launcher.log" echo Node.js 22 or later is required. node.exe was not found on PATH.',
   'goto failed',
   ':launch',
+  'if not exist "%~dp0start-ego-helper.cjs" (',
+  `  echo ${missingBootstrap}`,
+  `  >>"%~dp0launcher.log" echo ${missingBootstrap}`,
+  '  goto failed',
+  ')',
   '"%ego_node%" "%~dp0start-ego-helper.cjs"',
-  'if not errorlevel 1 exit /b 0',
+  // CMD compares ERRORLEVEL as a signed integer. A crash status can be negative.
+  'if errorlevel 1 goto failed',
+  'if errorlevel 0 exit /b 0',
   ':failed',
   'pause',
   'exit /b 1',

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { build } from 'esbuild';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { HELPER_PROTOCOL, HelperBridge, readEndpoint } from '../src/helper-bridge.ts';
@@ -55,6 +55,25 @@ function launch(env: NodeJS.ProcessEnv = {}) {
     child.stdin?.end(); // Let the batch file's error pause read EOF.
   });
 }
+
+windows('preserves the failure path for a Windows native crash exit code', async () => {
+  const entry = join(helperDir, 'start-ego-helper.cjs');
+  const crashCode = 0xc0000005;
+  await writeFile(entry, 'process.exit(' + crashCode + ');\n');
+  await expect(exec(process.execPath, [entry], { windowsHide: true })).rejects.toMatchObject({ code: crashCode });
+  expect((await launch()).code).toBe(1);
+});
+
+windows('explains how to regenerate when the companion startup file is missing', async () => {
+  await unlink(join(helperDir, 'start-ego-helper.cjs'));
+  const result = await launch();
+  const instruction = 'Regenerate the launch scripts from the Ego control panel.';
+  expect(result.code).toBe(1);
+  expect(result.stdout).toContain('start-ego-helper.cjs is missing.');
+  expect(result.stdout).toContain(instruction);
+  expect(await readFile(join(helperDir, 'launcher.log'), 'utf8')).toContain(instruction);
+});
+
 windows('reports a missing helper bundle and preserves a startup diagnostic', async () => {
   const result = await launch();
   expect(result.code).toBe(1);

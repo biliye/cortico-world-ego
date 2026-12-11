@@ -18,9 +18,12 @@ export class HelperBridge implements EgoBridge {
   async probe(): Promise<boolean> {
     return await this.status() === 'ready';
   }
-  async status(): Promise<HelperStatus> {
-    try { return await this.endpointStatus(await readEndpoint(this.dir)); }
-    catch { return 'offline'; }
+  async status(expectedPid?: number): Promise<HelperStatus> {
+    try {
+      const endpoint = await readEndpoint(this.dir);
+      if (expectedPid !== undefined && endpoint.pid !== expectedPid) return 'offline';
+      return await this.endpointStatus(endpoint);
+    } catch { return 'offline'; }
   }
   private async endpointStatus(endpoint: HelperEndpoint): Promise<HelperStatus> {
     try {

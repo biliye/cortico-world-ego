@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createServer } from 'node:http';
 import { readFile, writeFile, mkdir, unlink } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { build } from 'esbuild';
 import { prepareHelperLauncher } from '../src/helper-launcher.ts';
 import { HelperBridge, AutoBridge, readEndpoint } from '../src/helper-bridge.ts';
@@ -17,9 +17,11 @@ const result: Record<string, unknown> = { steps: [], hostElevated: await isEleva
 const steps = result.steps as string[];
 assert.equal(result.hostElevated, false, 'Run the test launcher from an ordinary-permission process');
 const { launcherFile } = await prepareHelperLauncher(helperDir, 'ego-browser');
-const encoded = (await readFile(launcherFile, 'ascii')).match(/-EncodedCommand ([A-Za-z0-9+/=]+)/)![1];
-// Executes the exact PowerShell payload from the generated .cmd; starts helper hidden.
-await promisify(execFile)('powershell.exe', ['-NoLogo', '-NoProfile', '-EncodedCommand', encoded], { windowsHide: true, timeout: 15000 });
+const launch = promisify(execFile)('cmd.exe', ['/d', '/c', basename(launcherFile)], {
+  cwd: dirname(launcherFile), windowsHide: true, timeout: 15000,
+});
+launch.child.stdin?.end();
+await launch;
 const helper = new HelperBridge(helperDir, () => 45000);
 const deadline = Date.now() + 12000;
 while (!await helper.probe() && Date.now() < deadline) await new Promise(r => setTimeout(r, 100));

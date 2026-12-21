@@ -18,6 +18,12 @@ export function normalizeSavedFailure(receipt: BridgeReceipt): BridgeReceipt {
   return normalizeFailure(receipt);
 }
 
+/** Older Ego versions report a missing Space only through this exact diagnostic. */
+export function missingSpaceId(error: string): number | undefined {
+  const match = /^task space not found:\s*(\d+)\s*$/i.exec(error);
+  return match ? Number(match[1]) : undefined;
+}
+
 /** Ego rejects an elevated client before executing the requested browser script. */
 export function normalizeFailure(receipt: BridgeReceipt): BridgeReceipt {
   // Stable transport/control codes take precedence over quoted text in diagnostics.
@@ -28,8 +34,7 @@ export function normalizeFailure(receipt: BridgeReceipt): BridgeReceipt {
   }
   if (/\bENOENT\b/.test(error) && !receipt.uncertain) return { ...receipt, code: 'EGO_CLI_NOT_FOUND', uncertain: false };
   if (/Failed to connect to ego_cli bootstrap/i.test(error)) return { ...receipt, code: 'EGO_BROWSER_UNAVAILABLE', uncertain: false };
-  // Older Ego versions return this exact message without a structured control code.
-  if (!receipt.uncertain && /^task space not found:\s*\d+\s*$/i.test(error)) return { ...receipt, code: 'EGO_TASK_SPACE_NOT_FOUND' };
+  if (!receipt.uncertain && missingSpaceId(error) !== undefined) return { ...receipt, code: 'EGO_TASK_SPACE_NOT_FOUND' };
   return receipt;
 }
 export function isConnectionFailure(code?: string): boolean {

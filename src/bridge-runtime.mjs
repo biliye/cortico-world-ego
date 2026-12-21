@@ -106,7 +106,8 @@ export async function execute({ operation, args }) {
     }
     else if (operation === 'finish') { value = await task.finish({ keep: [] }); }
     else if (operation === 'open') {
-      const blank = (await task.tabs()).find(t => t.label && t.openedBy === 'agent' && /^(about:blank|chrome:\/\/newtab\/?)$/.test(t.url));
+      // A New Tab URL may hide an extension target that Ego cannot attach to.
+      const blank = (await task.tabs()).find(t => t.label && t.openedBy === 'agent' && t.url === 'about:blank');
       const page = blank ? task.page(blank.label) : await task.newPage();
       // The label survives failed navigation, allowing later inspection or closure.
       try {

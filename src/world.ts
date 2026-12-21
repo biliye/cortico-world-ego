@@ -11,7 +11,7 @@ import { EGO_DEFAULTS, bounded, egoConfigGroup, type EgoConfigSection } from './
 import { EGO_TOOL_DECLS } from './tools.ts';
 import { AutoBridge, HelperBridge, type HelperStatus } from './helper-bridge.ts';
 import { prepareHelperLauncher } from './helper-launcher.ts';
-import { isConnectionFailure, normalizeFailure, normalizeSavedFailure, PAGE_SCRIPTS_DISABLED } from './failures.ts';
+import { isConnectionFailure, missingSpaceId, normalizeFailure, normalizeSavedFailure, PAGE_SCRIPTS_DISABLED } from './failures.ts';
 import { MAX_FILE_BYTES, safeFilename } from './file-transfer.mjs';
 import { captureOptions, samplingOverride, samplingPlan, samplingSummary, targetOffset, type SamplingOverride, type SamplingPlan } from './sampling.ts';
 import { EgoSearch } from './search.ts';
@@ -83,6 +83,8 @@ export class EgoWorld implements World {
   private lastCommandError?: string;
   private host?: WorldHost;
   private running = false;
+  private starting = false;
+  private readonly startupEvents: number[] = [];
   private connected = false;
   private queue: Promise<unknown> = Promise.resolve();
   private lifetime = new AbortController();
@@ -352,15 +354,29 @@ export class EgoWorld implements World {
           lastUnknownEvaluation: saved.lastUnknownEvaluation && typeof saved.lastUnknownEvaluation === 'object' ? saved.lastUnknownEvaluation : undefined };
       }
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { this.saved = { halted: true, reason: `Cannot read Ego state: ${String(error)}` }; } }
-    if (this.saved.halted && !this.canRecoverMissingSpace()) { this.scheduleControlCheck(); await this.event('state', `Ego paused: ${this.saved.reason}`, 'external'); return; }
     await this.serial(async () => {
-      try { const missing = this.canRecoverMissingSpace(); await this.connect(missing, missing); }
-      catch (error) { this.connected = false; await this.event('state', `Ego connection failed: ${String(error)}`, 'external'); }
+      this.starting = true;
+      try {
+        const missing = this.canRecoverMissingSpace();
+        if (this.saved.halted && !missing) {
+          this.scheduleControlCheck();
+          await this.event('state', `Ego paused: ${this.saved.reason}`, 'external');
+          return;
+        }
+        await this.connect(missing, missing);
+      } catch (error) {
+        this.connected = false;
+        await this.event('state', `Ego connection failed: ${String(error)}`, 'external');
+      } finally { this.starting = false; }
     });
   }
   async stop(): Promise<void> {
     const watch = this.watch; this.running = false; this.cancelWatch(); this.clearPlaybackKeepalive(); this.clearSpaceRecovery(); this.clearControlCheck(); this.lifetime.abort();
     await this.queue.catch(() => {});
+    // An undelivered startup notice must not describe a previous activation as current.
+    for (const cursor of this.startupEvents.splice(0)) {
+      await this.host?.withdrawPending?.(cursor).catch(() => {});
+    }
     // Do not touch a Space after user takeover or an uncertain command outcome.
     if (watch && !this.saved.halted && this.connected) {
       try { await this.bridge.run('video', { spaceId: this.saved.spaceId, ...watch, action: 'pause' }); }
@@ -540,18 +556,19 @@ export class EgoWorld implements World {
     this.recoveryTimer.unref?.();
     this.recoveryDelay = Math.min(this.recoveryDelay * 2, 60000);
   }
-  private async connect(byName = false, automatic = false, signal?: AbortSignal): Promise<void> {
+  private async connect(byName = false, automatic = false, signal?: AbortSignal): Promise<unknown[] | undefined> {
     if (automatic) this.recoveringSpace = true;
     try {
-      await this.command('connect', {}, signal, byName, byName);
+      const inventory = await this.command('connect', {}, signal, byName, byName);
       this.lifetime.signal.throwIfAborted(); signal?.throwIfAborted();
       this.connected = true; this.saved.halted = false; this.saved.reason = ''; this.saved.code = undefined; this.saved.spaceMissing = false; this.saved.uncertain = false; this.saved.observationTimeout = false; this.saved.evaluation = undefined; this.saved.evaluationRecoveryBlocked = undefined;
       this.clearControlCheck();
       this.clearSpaceRecovery();
       await this.save(); await this.event('state', `Ego connected. Space ${this.saved.spaceId} (${this.spaceName}).${byName ? ` ${automatic ? 'Automatically' : 'The operator'} re-established the missing Space by its dedicated name. ${SPACE_RESET_HINT}` : ''}${this.saved.lastUnknownEvaluation ? ` ${UNKNOWN_EVALUATION_HINT}` : ''}`, 'internal');
+      return Array.isArray(inventory?.pages) ? inventory.pages : undefined;
     } catch (error) {
       if (!byName && this.canRecoverMissingSpace() && this.running && !this.lifetime.signal.aborted && !signal?.aborted) {
-        await this.connect(true, true, signal); return;
+        return await this.connect(true, true, signal);
       }
       if (automatic && !signal?.aborted) this.scheduleSpaceRecovery();
       throw error;
@@ -567,13 +584,14 @@ export class EgoWorld implements World {
     if (this.saved.halted && !operatorResume && !diagnostic) throw new BrowserCommandError(`Ego paused: ${this.saved.reason}`, this.pausedToolMessage(), true);
     signal?.throwIfAborted();
     const combined = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal;
+    const expectedId = byName ? undefined : this.saved.spaceId;
     let receipt: BridgeReceipt;
     try {
       const watch = this.watch;
       const watchedPage = operation === 'video' ? args.danmakuWatchPage : watch?.renewDanmakuWatch ? watch.page : undefined;
       receipt = normalizeFailure(await this.bridge.run(operation, {
         ...args, restoreMinimized: this.options.cfg.restoreMinimized,
-        spaceId: byName ? undefined : this.saved.spaceId, spaceName: this.spaceName,
+        spaceId: expectedId, spaceName: this.spaceName,
         ...(typeof watchedPage === 'string' && { danmakuWatchPage: watchedPage, danmakuWatchLeaseMs: bounded(this.options.cfg.requestTimeoutMs, 5000, 120000, 45000) }),
       }, combined, canEvaluate));
     } catch (error) {
@@ -583,13 +601,22 @@ export class EgoWorld implements World {
       throw new BrowserCommandError(PAGE_SCRIPTS_DISABLED.error, PAGE_SCRIPTS_HELP, true);
     }
     // A failed diagnostic cannot erase, weaken or replace the original uncertain stop.
-    if (diagnostic && (receipt.error || receipt.uncertain || receipt.spaceId !== this.saved.spaceId)) {
+    if (diagnostic && (receipt.error || receipt.code || receipt.uncertain || receipt.spaceId !== this.saved.spaceId)) {
       throw new BrowserCommandError(`Ego diagnostic failed: ${receipt.code ?? ''}: ${receipt.error ?? 'Uncertain or mismatched Space receipt'}`,
         `Ego diagnostic failed (${publicFailureCode(receipt.code)}). The evaluation pause remains in effect. Do not replay the timed-out script.`);
     }
-    if (receipt.spaceId && !receipt.error) {
-      if (receipt.spaceId !== this.saved.spaceId) this.clearPlaybackKeepalive();
-      this.saved.spaceId = receipt.spaceId; await this.save();
+    // Only a name-based connection can bind a new id. Never persist a stale tool result.
+    const validId = typeof receipt.spaceId === 'number' && Number.isSafeInteger(receipt.spaceId) && receipt.spaceId > 0;
+    const missingId = receipt.code === 'EGO_TASK_SPACE_NOT_FOUND' ? missingSpaceId(receipt.error ?? '') : undefined;
+    const mismatched = expectedId !== undefined && (
+      (receipt.spaceId !== undefined && receipt.spaceId !== expectedId) || (missingId !== undefined && missingId !== expectedId)
+    );
+    if (mismatched || (!receipt.error && (receipt.uncertain || receipt.code || !validId))) {
+      receipt = { error: 'Invalid Ego receipt or unexpected Space id. Check the Space before resuming.', uncertain: true };
+    }
+    if (!receipt.error && operation === 'connect' && receipt.spaceId !== this.saved.spaceId) {
+      this.clearPlaybackKeepalive();
+      this.saved.spaceId = receipt.spaceId;
     }
     if (receipt.error) {
       if (isConnectionFailure(receipt.code)) {
@@ -611,12 +638,19 @@ export class EgoWorld implements World {
         this.clearControlCheck(); this.scheduleControlCheck();
         this.saved.spaceMissing = receipt.code === 'EGO_TASK_SPACE_NOT_FOUND' && !receipt.uncertain; this.cancelWatch(); this.connected = false;
         if (!this.saved.spaceMissing) this.clearSpaceRecovery();
-        await this.save(); await this.event('state', `Ego stopped: ${this.saved.reason}`, 'external');
+        await this.save();
+        // A confirmed missing id is recoverable. Report the final outcome, not a transient stop.
+        if (!this.canRecoverMissingSpace() || operatorResume || combined.aborted) {
+          await this.event('state', `Ego stopped: ${this.saved.reason}`, 'external');
+        }
         if (this.canRecoverMissingSpace() && this.running && !combined.aborted) {
           this.scheduleSpaceRecovery();
           if (!byName && !operatorResume && operation !== 'connect') {
-            try { await this.connect(true, true, signal); }
-            catch (error) {
+            try {
+              const pages = await this.connect(true, true, signal);
+              // connect already listed the new Space. Never replay an operation against new labels.
+              if (operation === 'tabs' && pages) return pages;
+            } catch (error) {
               throw new BrowserCommandError(`Automatic Space recovery failed: ${String(error)}`,
                 `Automatic Space recovery failed. ${this.pausedToolMessage()}`);
             }
@@ -629,6 +663,9 @@ export class EgoWorld implements World {
       const page = operation === 'open' && typeof receipt.pageLabel === 'string' && /^p[1-9][0-9]*$/.test(receipt.pageLabel) ? receipt.pageLabel : undefined;
       let hint = 'Check the browser and the World panel before retrying. Use ego_tabs for current page labels.';
       if (page) hint = `Use ego_read or ego_close with page=${page}, or list current pages with ego_tabs.`;
+      if (/^(?:page=p\d+: )?ego-browser blocks CDP access to all extensions by default\./i.test(receipt.error)) {
+        hint = 'Ego cannot access an extension-controlled page. Use ego_open with the intended HTTP(S) URL and use the returned page label.';
+      }
       if (receipt.code === 'EGO_DOWNLOAD_START_TIMEOUT') {
         hint = 'The download outcome is unknown. Check ego_read or ego_tabs. If you find the intended file URL, use ego_download with url. Do not repeat the click blindly.';
       }
@@ -1029,7 +1066,10 @@ export class EgoWorld implements World {
     return result;
   }
   private async event(type: string, text: string, origin: EventOrigin): Promise<void> {
-    await this.host?.pushEvent({ type: `ego.${type}`, source: this.id, senderKey: this.id, ts: nowIso(this.options.timezone), text, origin }, { trigger: 'flush' });
+    // Hot activation waits for the current model batch. Do not start one from inside start().
+    const event = await this.host?.pushEvent({ type: `ego.${type}`, source: this.id, senderKey: this.id, ts: nowIso(this.options.timezone), text, origin },
+      { trigger: this.starting ? 'piggyback' : 'flush' });
+    if (this.starting && event?.contextDelivery === 'deliver') this.startupEvents.push(event.cursor);
   }
   private reportCommandError(diagnostic: string): void {
     this.lastCommandError = diagnostic;

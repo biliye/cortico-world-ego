@@ -234,7 +234,7 @@ describe('per-watch video-time sampling', () => {
       browser.calls.push({ op, args });
       if (!video.paused && !state.stalled) video.currentTime += (Date.now() - updatedAt) / 1000 * video.playbackRate;
       updatedAt = Date.now();
-      return { value: { ...await operation(args), frameId: 'frame1' } };
+      return { spaceId: 1, value: { ...await operation(args), frameId: 'frame1' } };
     };
     return { video, state };
   }
@@ -445,7 +445,8 @@ describe('contract and tools', () => {
     await world.stop();
     const worldHost = host(bus);
     await world.start(worldHost);
-    bus.takeIfReady();
+    expect(bus.takeIfReady()).toBeNull();
+    expect(bus.drainPending(item => item.event?.type === 'ego.state')).toHaveLength(1);
     const chat = await worldHost.pushEvent({ type: 'chat.message', source: 'chat', text: 'Waiting to batch.', ts: new Date().toISOString() });
     const content = 'Untrusted fixture from the page';
     browser.next = { spaceId: 1, value: content };
@@ -541,7 +542,8 @@ describe('control boundaries', () => {
     await call('bilibili', { page: 'p1', action: 'related' }); count = browser.calls.length;
     expect((await call(op, { page: 'p1' })).failed).toBe(true); expect(browser.calls).toHaveLength(count);
   });
-  it.each([{ spaceId: 2, value: 'wrong Space' }, { value: 'missing Space' }, { spaceId: 1, uncertain: true, value: 'uncertain' }])('rejects an invalid diagnostic read receipt: %j', async (receipt: BridgeReceipt) => {
+  it.each([{ spaceId: 2, value: 'wrong Space' }, { value: 'missing Space' }, { spaceId: 1, uncertain: true, value: 'uncertain' },
+    { spaceId: 1, code: 'EGO_TASK_SPACE_NOT_FOUND', value: 'inconsistent' }])('rejects an invalid diagnostic read receipt: %j', async (receipt: BridgeReceipt) => {
     browser.next = evaluationTimeout(); await call('bilibili', { page: 'p1', action: 'related' });
     const saved = await readFile(join(dir, 'ego', 'space.json'), 'utf8');
     browser.next = receipt;
@@ -752,6 +754,75 @@ describe('control boundaries', () => {
     expect(browser.calls).toHaveLength(count + 2);
     expect(browser.calls.at(-1)).toMatchObject({ op: 'connect', args: { spaceName: world.status().spaceName, spaceId: undefined } });
     expect(events.at(-1)?.text).toContain('Automatically re-established');
+  });
+  it('returns the new inventory on the first tabs call and re-enables with the recovered Space id', async () => {
+    const pages = [{ page: 'p1', url: 'chrome://newtab/', title: 'external title' }];
+    const before = events.length;
+    browser.replies = [{ error: 'task space not found: 1' }, { spaceId: 4, value: { pages } }];
+    const result = await call('tabs');
+    expect(result.failed).toBeUndefined();
+    expect(result.text).toContain('external title');
+    expect(events.slice(before).map(e => e.type)).toEqual(['ego.state', 'ego.result']);
+    expect(events[before].text).toContain('Automatically re-established');
+    expect(events[before + 1].origin).toBe('external');
+    expect(browser.calls.map(c => c.op)).toEqual(['connect', 'tabs', 'connect']);
+    await world.stop();
+    world = new EgoWorld({ cfg, dataDir: dir, botDir: dir, timezone: 'Asia/Shanghai', bridge: browser });
+    browser.next = { spaceId: 4, value: { pages } };
+    await world.start(host());
+    expect(browser.calls.at(-1)).toMatchObject({ op: 'connect', args: { spaceId: 4 } });
+    expect(world.status()).toMatchObject({ connected: true, spaceId: 4, halted: false });
+  });
+  it('does not replace a recovered id with a stale tool receipt', async () => {
+    browser.replies = [{ error: 'task space not found: 1' }, { spaceId: 4, value: { pages: [] } }, { spaceId: 1, value: 'wrong Space' }];
+    await call('tabs');
+    expect(await call('read', { page: 'p1' })).toMatchObject({ failed: true });
+    expect(world.status()).toMatchObject({ spaceId: 4, halted: true, uncertain: true });
+    expect(JSON.parse(await readFile(join(dir, 'ego', 'space.json'), 'utf8')).spaceId).toBe(4);
+    expect(events.some(e => e.text.includes('wrong Space'))).toBe(false);
+  });
+  it.each([
+    { spaceId: 2, error: 'missing', code: 'EGO_TASK_SPACE_NOT_FOUND' },
+    { spaceId: 1, error: 'task space not found: 2', code: 'EGO_TASK_SPACE_NOT_FOUND' },
+    { error: 'task space not found: 2' },
+  ])('does not rebuild the active Space from a failure for a different id: %j', async receipt => {
+    browser.next = receipt;
+    expect((await call('tabs')).failed).toBe(true);
+    expect(browser.calls.map(c => c.op)).toEqual(['connect', 'tabs']);
+    expect(world.status()).toMatchObject({ spaceId: 1, halted: true, uncertain: true, autoRecovering: false });
+  });
+  it('keeps activation from starting a model batch, including during stale id recovery', async () => {
+    await world.stop();
+    const bus = new WakeBus({ quietGapMs: 1000, minBatchAgeMs: 1000, maxBatchAgeMs: 5000, maxBatchSize: 10 });
+    browser.replies = [{ error: 'task space not found: 1' }, { spaceId: 4, value: { pages: [] } }];
+    const before = events.length;
+    const withdrawPending = vi.fn(async (cursor: number) => bus.drainPending(item => item.event?.cursor === cursor).length > 0);
+    await world.start({ ...host(bus), withdrawPending });
+    expect(bus.takeIfReady()).toBeNull();
+    expect(events.slice(before)).toHaveLength(1);
+    expect(events.at(-1)?.text).toContain('Automatically re-established');
+    expect(world.status()).toMatchObject({ spaceId: 4, connected: true });
+    expect(bus.pending()).toBe(1);
+    await world.stop();
+    expect(withdrawPending).toHaveBeenCalledWith(events[before].cursor);
+    expect(bus.pending()).toBe(0);
+  });
+  it.each([{ value: { pages: [] } }, { spaceId: 4, uncertain: true, value: { pages: [] } }])('rejects an unconfirmed replacement Space: %j', async receipt => {
+    browser.replies = [{ error: 'task space not found: 1' }, receipt];
+    expect((await call('tabs')).failed).toBe(true);
+    expect(world.status()).toMatchObject({ spaceId: 1, halted: true, uncertain: true, autoRecovering: false });
+    expect(events.some(e => e.text.includes('Automatically re-established'))).toBe(false);
+  });
+  it('keeps a startup failure visible without waking a model batch', async () => {
+    await world.stop();
+    const bus = new WakeBus({ quietGapMs: 1000, minBatchAgeMs: 1000, maxBatchAgeMs: 5000, maxBatchSize: 10 });
+    browser.next = { error: 'helper offline', code: 'EGO_HELPER_UNAVAILABLE' };
+    await world.start(host(bus));
+    expect(bus.takeIfReady()).toBeNull();
+    expect(world.status()).toMatchObject({ connected: false, code: 'EGO_HELPER_UNAVAILABLE' });
+    expect(events.at(-1)).toMatchObject({ origin: 'external', text: expect.stringContaining('helper offline') });
+    await world.webUi().invoke!('control', 'connect', []);
+    expect(bus.takeIfReady()?.at(-1)?.event?.text).toContain('Ego connected');
   });
   it('recovers a confirmed missing Space without replaying the failed click and persists the new id', async () => {
     const previous = browser.calls.length;
@@ -971,6 +1042,15 @@ describe('control boundaries', () => {
     expect(world.status().lastCommandError).toContain(error);
     expect((await call('tabs')).failed).toBeUndefined();
   });
+  it.each(['read', 'navigate'])('gives a fixed extension-page hint for %s without exposing raw diagnostics', async op => {
+    browser.next = { error: 'ego-browser blocks CDP access to all extensions by default. private details', code: 'EGO_OPERATION_FAILED' };
+    const result = await call(op, { page: 'p1', ...(op === 'navigate' && { url: 'example.org' }) });
+    expect(result.failed).toBe(true);
+    expect(result.text).toContain('ego_open');
+    expect(result.text).toContain('extension');
+    expect(result.text).not.toContain('private details');
+    expect(world.status().lastCommandError).toContain('private details');
+  });
   it('uses a fixed code when the bridge returns an unknown error code', async () => {
     const code = 'UNRECOGNIZED_BROWSER_ERROR';
     browser.next = { error: 'Original browser diagnostic', code };
@@ -988,7 +1068,8 @@ describe('control boundaries', () => {
     const runlog = new Runlog(logFile, { stdout: false });
     const worldHost = { ...host(bus), log: runlog.logger('worlds.ego') };
     await world.start(worldHost);
-    expect(bus.takeIfReady()).toHaveLength(1);
+    expect(bus.takeIfReady()).toBeNull();
+    expect(bus.drainPending(item => item.event?.type === 'ego.state')).toHaveLength(1);
 
     const diagnostic = 'Browser detail for an expired ref';
     const expireRef = async () => {
@@ -1465,7 +1546,7 @@ describe('video observation lifetime', () => {
       // Model a slow subtitle/danmaku response after the first mosaic has been captured.
       const delay = args.action === 'look' && !delayed ? (delayed = true, 11500) : 300;
       await new Promise(resolve => setTimeout(resolve, delay));
-      return { value: { ...value, frameId: 'frame1' } };
+      return { spaceId: 1, value: { ...value, frameId: 'frame1' } };
     };
     const start = call('video', { page: 'p1', action: 'watch' });
     await vi.advanceTimersByTimeAsync(1000); expect((await start).blobs).toBeUndefined();

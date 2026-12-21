@@ -273,6 +273,25 @@ it.each([true, false])('reads Douyin danmaku only when enabled, through serializ
   expect(fetch).toHaveBeenCalledOnce();
   expect(fetch).toHaveBeenCalledWith(observed, expect.any(Object));
 });
+it.each(['chrome://newtab/', 'chrome://newtab', 'chrome-extension://fixture/index.html'])('opens a fresh page instead of navigating %s', async url => {
+  task.tabs = async () => [{ label: 'p1', openedBy: 'agent', url }, { label: 'p3', openedBy: 'user', url: 'about:blank' }];
+  page.goto = vi.fn().mockRejectedValue(new Error('ego-browser blocks CDP access to all extensions by default.'));
+  const fresh = { ...page, label: 'p2', goto: vi.fn(), snapshot: async () => 'fresh' };
+  task.newPage = vi.fn(async () => fresh);
+  const result = await execute({ operation: 'open', args: { url: 'https://example.com' } });
+  expect(result.value).toMatchObject({ page: 'p2', snapshot: 'fresh' });
+  expect(fresh.goto).toHaveBeenCalledOnce();
+  expect(page.goto).not.toHaveBeenCalled();
+  expect(page.close).not.toHaveBeenCalled();
+});
+it('still reuses an agent about:blank without replaying failed navigation', async () => {
+  task.tabs = async () => [{ label: 'p1', openedBy: 'agent', url: 'about:blank' }];
+  task.newPage = vi.fn();
+  page.goto = vi.fn().mockRejectedValue(new Error('net::ERR_ABORTED'));
+  expect(await execute({ operation: 'open', args: { url: 'https://example.com' } })).toMatchObject({ pageLabel: 'p1', code: 'EGO_OPERATION_FAILED' });
+  expect(page.goto).toHaveBeenCalledOnce();
+  expect(task.newPage).not.toHaveBeenCalled();
+});
 it('refuses to close a user-owned tab even when it is managed', async () => {
   task.tabs = async () => [{ label: 'p1', openedBy: 'unknown' }];
   const result = await execute({ operation: 'close', args: { page: 'p1' } });

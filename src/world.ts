@@ -11,7 +11,7 @@ import { EGO_DEFAULTS, bounded, egoConfigGroup, type EgoConfigSection } from './
 import { EGO_TOOL_DECLS } from './tools.ts';
 import { AutoBridge, HelperBridge, type HelperStatus } from './helper-bridge.ts';
 import { prepareHelperLauncher } from './helper-launcher.ts';
-import { isConnectionFailure, normalizeFailure, normalizeSavedFailure, PAGE_SCRIPTS_DISABLED } from './failures.ts';
+import { isConnectionFailure, missingSpaceId, normalizeFailure, normalizeSavedFailure, PAGE_SCRIPTS_DISABLED } from './failures.ts';
 import { MAX_FILE_BYTES, safeFilename } from './file-transfer.mjs';
 import { captureOptions, samplingOverride, samplingPlan, samplingSummary, targetOffset, type SamplingOverride, type SamplingPlan } from './sampling.ts';
 import { EgoSearch } from './search.ts';
@@ -607,7 +607,11 @@ export class EgoWorld implements World {
     }
     // Only a name-based connection can bind a new id. Never persist a stale tool result.
     const validId = typeof receipt.spaceId === 'number' && Number.isSafeInteger(receipt.spaceId) && receipt.spaceId > 0;
-    if (!receipt.error && (receipt.uncertain || receipt.code || !validId || (expectedId !== undefined && receipt.spaceId !== expectedId))) {
+    const missingId = receipt.code === 'EGO_TASK_SPACE_NOT_FOUND' ? missingSpaceId(receipt.error ?? '') : undefined;
+    const mismatched = expectedId !== undefined && (
+      (receipt.spaceId !== undefined && receipt.spaceId !== expectedId) || (missingId !== undefined && missingId !== expectedId)
+    );
+    if (mismatched || (!receipt.error && (receipt.uncertain || receipt.code || !validId))) {
       receipt = { error: 'Invalid Ego receipt or unexpected Space id. Check the Space before resuming.', uncertain: true };
     }
     if (!receipt.error && operation === 'connect' && receipt.spaceId !== this.saved.spaceId) {

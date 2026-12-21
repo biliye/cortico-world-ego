@@ -781,6 +781,16 @@ describe('control boundaries', () => {
     expect(JSON.parse(await readFile(join(dir, 'ego', 'space.json'), 'utf8')).spaceId).toBe(4);
     expect(events.some(e => e.text.includes('wrong Space'))).toBe(false);
   });
+  it.each([
+    { spaceId: 2, error: 'missing', code: 'EGO_TASK_SPACE_NOT_FOUND' },
+    { spaceId: 1, error: 'task space not found: 2', code: 'EGO_TASK_SPACE_NOT_FOUND' },
+    { error: 'task space not found: 2' },
+  ])('does not rebuild the active Space from a failure for a different id: %j', async receipt => {
+    browser.next = receipt;
+    expect((await call('tabs')).failed).toBe(true);
+    expect(browser.calls.map(c => c.op)).toEqual(['connect', 'tabs']);
+    expect(world.status()).toMatchObject({ spaceId: 1, halted: true, uncertain: true, autoRecovering: false });
+  });
   it('keeps activation from starting a model batch, including during stale id recovery', async () => {
     await world.stop();
     const bus = new WakeBus({ quietGapMs: 1000, minBatchAgeMs: 1000, maxBatchAgeMs: 5000, maxBatchSize: 10 });
